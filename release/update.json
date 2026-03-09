@@ -1,20 +1,20 @@
 {
-  "latest_version": "5.2.1",
-  "release_time": "2026-03-08T14:12:00+08:00",
-  "release_note": "## v5.2.1 - Workflow Center 1.0 正式完成\n\n### Workflow Center 1.0\n- 新增完整工作流中心，支持设置、模板管理、AI 生成、运行详情、步骤进度与事件流\n- 支持复杂任务自动接管原会话，支持暂停、继续、重试、审批、取消与多实例并发\n- 节点支持 skill、关键步骤落文件、最终结果回传 QQ 私聊/群聊\n\n### 文件与回传\n- 关键步骤结果自动写入 OpenClaw 工作区 workflows/<channel>/<user>/<shortId>/\n- 工作流详情页新增产出文件区，支持预览、下载、单文件重发、批量重发最终文件\n- 工作流文件预览已对齐工作区弹窗体验，Markdown 支持渲染/源码切换\n\n### 稳定性修复\n- 修复重复创建工作流实例、等待用户回复后无法继续、审批恢复异常等问题\n- 修复 outputFile 被错误生成成 true/false 的异常文件名问题\n- 优化工作流模型上下文裁剪、超时后精简上下文重试与大步骤输出约束，降低中后段 504 超时概率",
+  "latest_version": "5.2.7",
+  "release_time": "2026-03-09T08:57:00+08:00",
+  "release_note": "## v5.2.7 - QQ 通道稳定性修复与插件安装体验改进\n\n### QQ (NapCat)\n- 收紧 QQ 自动接管条件，避免用户未启用时被默认写入 openclaw.json\n- 为 Docker 版 NapCat 增加账号级 onebot11_<uin>.json 网络配置自修复，降低登录后掉线与 WS / HTTP 不可用的问题\n- 新增删除 QQ 通道按钮，可一键删除 NapCat、卸载 qq 插件、清空 QQ 相关配置并重启网关\n\n### 通道安装与插件仓库\n- 插件型通道支持在通道页直接一键安装，不再必须跳转插件中心\n- 修复插件镜像仓库缺失 registry.json 的问题，并新增 Gitee 回退源，减少用户刷新后只看到部分插件的情况\n\n### 运行状态\n- 只要检测到 OpenClaw 正在运行且网关在线，就统一视为运行正常，不再额外显示外部管理告警",
   "download_urls": {
-    "linux_amd64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.1-linux-amd64",
-    "linux_arm64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.1-linux-arm64",
-    "darwin_amd64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.1-darwin-amd64",
-    "darwin_arm64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.1-darwin-arm64",
-    "windows_amd64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.1-windows-amd64.exe"
+    "linux_amd64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.7-linux-amd64",
+    "linux_arm64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.7-linux-arm64",
+    "darwin_amd64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.7-darwin-amd64",
+    "darwin_arm64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.7-darwin-arm64",
+    "windows_amd64": "http://39.102.53.188:16198/clawpanel/releases/clawpanel-v5.2.7-windows-amd64.exe"
   },
   "sha256": {
-    "linux_amd64": "50b37f0c2d5c2487dd98bdad35656886386c5fc2121f2b01c6204e376d288dcc",
-    "linux_arm64": "4c00019f3cc7f40def04e707d95463c023e60611d53cf5699f1b04f3189be964",
-    "darwin_amd64": "3572706d61f4cd4cf9895f8a702b01b21385e26b97d4290aa75ece7088664c65",
-    "darwin_arm64": "fac3e2b0f1ce72b48dcc6f1a43cac66d366321094989b9597bc7f4c603a0308a",
-    "windows_amd64": "d7b1707a1dfcf68c789c30c7aefcc61f1cf134532ff19879812f9d333a467183"
+    "linux_amd64": "ca906f51f49f592836bab46f8aa86de5d09ec774e4a6828e7e6d3937d5a5436b",
+    "linux_arm64": "dd53c962e7cf7f34da907eb676dfe2bcd42f7b5f3e9dfc7bf33a63840f7f35ba",
+    "darwin_amd64": "fad53d9185cda3207444de2192243b2766b0af81b5db8c5b6966b5a53efc3c76",
+    "darwin_arm64": "ddfc8910c6fcf05a349db789e7b7694861ccf833cb9d293dafb93d55146461fe",
+    "windows_amd64": "265494b054401f055a732c19a68aaff97d6276dc93cdc2cbf52f1fd8710d77cf"
   },
   "major_change": false,
   "change_warning": ""

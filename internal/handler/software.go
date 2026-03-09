@@ -9,10 +9,14 @@ import (
 	"os/exec"
 	"path/filepath"
 	"runtime"
+	"strconv"
 	"strings"
 
 	"github.com/gin-gonic/gin"
 	"github.com/zhaoxinyi02/ClawPanel/internal/config"
+	"github.com/zhaoxinyi02/ClawPanel/internal/monitor"
+	"github.com/zhaoxinyi02/ClawPanel/internal/plugin"
+	"github.com/zhaoxinyi02/ClawPanel/internal/process"
 	"github.com/zhaoxinyi02/ClawPanel/internal/taskman"
 )
 
@@ -29,6 +33,16 @@ type SoftwareInfo struct {
 	Icon        string `json:"icon,omitempty"`
 }
 
+type QQChannelState struct {
+	PluginInstalled bool   `json:"pluginInstalled"`
+	NapCatInstalled bool   `json:"napcatInstalled"`
+	Configured      bool   `json:"configured"`
+	Enabled         bool   `json:"enabled"`
+	ResidualConfig  bool   `json:"residualConfig"`
+	InstallPath     string `json:"installPath,omitempty"`
+	Message         string `json:"message,omitempty"`
+}
+
 func hasQQPlugin(cfg *config.Config) bool {
 	for _, candidate := range []string{
 		filepath.Join(cfg.OpenClawDir, "extensions", "qq"),
@@ -39,6 +53,179 @@ func hasQQPlugin(cfg *config.Config) bool {
 		}
 	}
 	return false
+}
+
+func qqPluginInstallPath(cfg *config.Config) string {
+	for _, candidate := range []string{
+		filepath.Join(cfg.OpenClawDir, "extensions", "qq"),
+		filepath.Join(filepath.Dir(cfg.OpenClawDir), "extensions", "qq"),
+	} {
+		if info, err := os.Stat(candidate); err == nil && info.IsDir() {
+			return candidate
+		}
+	}
+	return filepath.Join(cfg.OpenClawDir, "extensions", "qq")
+}
+
+func napcatInstalled(cfg *config.Config) bool {
+	if runtime.GOOS == "windows" {
+		return getNapCatShellDir(cfg) != ""
+	}
+	exists, _ := getDockerContainerStatus("openclaw-qq")
+	return exists
+}
+
+func readQQChannelState(cfg *config.Config) QQChannelState {
+	state := QQChannelState{
+		PluginInstalled: hasQQPlugin(cfg),
+		NapCatInstalled: napcatInstalled(cfg),
+		InstallPath:     qqPluginInstallPath(cfg),
+	}
+	ocConfig, err := cfg.ReadOpenClawJSON()
+	if err != nil || ocConfig == nil {
+		state.Message = "OpenClaw 配置文件不存在或尚未初始化"
+		return state
+	}
+	channels, _ := ocConfig["channels"].(map[string]interface{})
+	plugins, _ := ocConfig["plugins"].(map[string]interface{})
+	entries, _ := plugins["entries"].(map[string]interface{})
+	installs, _ := plugins["installs"].(map[string]interface{})
+	qqChannel, _ := channels["qq"].(map[string]interface{})
+	qqEntry, _ := entries["qq"].(map[string]interface{})
+	qqInstall, _ := installs["qq"].(map[string]interface{})
+	state.Configured = qqChannel != nil || qqEntry != nil || qqInstall != nil
+	state.Enabled = false
+	if qqChannel != nil {
+		if enabled, _ := qqChannel["enabled"].(bool); enabled {
+			state.Enabled = true
+		}
+	}
+	if qqEntry != nil {
+		if enabled, _ := qqEntry["enabled"].(bool); enabled {
+			state.Enabled = true
+		}
+	}
+	state.ResidualConfig = state.Configured && !state.PluginInstalled && !state.NapCatInstalled
+	if state.ResidualConfig {
+		state.Message = "检测到旧版本遗留的 QQ 配置，可清理后恢复为纯净状态"
+	}
+	return state
+}
+
+func applyQQChannelConfig(ocConfig map[string]interface{}, installPath string, enabled bool) {
+	if ocConfig == nil {
+		return
+	}
+	gw, _ := ocConfig["gateway"].(map[string]interface{})
+	if gw == nil {
+		gw = map[string]interface{}{}
+		ocConfig["gateway"] = gw
+	}
+	gw["mode"] = "local"
+
+	channels, _ := ocConfig["channels"].(map[string]interface{})
+	if channels == nil {
+		channels = map[string]interface{}{}
+		ocConfig["channels"] = channels
+	}
+	qqChannel, _ := channels["qq"].(map[string]interface{})
+	if qqChannel == nil {
+		qqChannel = map[string]interface{}{}
+		channels["qq"] = qqChannel
+	}
+	if strings.TrimSpace(fmt.Sprint(qqChannel["wsUrl"])) == "" {
+		qqChannel["wsUrl"] = "ws://127.0.0.1:3001"
+	}
+	qqChannel["enabled"] = enabled
+
+	plugins, _ := ocConfig["plugins"].(map[string]interface{})
+	if plugins == nil {
+		plugins = map[string]interface{}{}
+		ocConfig["plugins"] = plugins
+	}
+	entries, _ := plugins["entries"].(map[string]interface{})
+	if entries == nil {
+		entries = map[string]interface{}{}
+		plugins["entries"] = entries
+	}
+	entries["qq"] = map[string]interface{}{"enabled": enabled}
+
+	installs, _ := plugins["installs"].(map[string]interface{})
+	if installs == nil {
+		installs = map[string]interface{}{}
+		plugins["installs"] = installs
+	}
+	installs["qq"] = map[string]interface{}{
+		"installPath": installPath,
+		"source":      "path",
+		"version":     "latest",
+	}
+}
+
+func removeQQChannelConfig(ocConfig map[string]interface{}) {
+	if ocConfig == nil {
+		return
+	}
+	if channels, ok := ocConfig["channels"].(map[string]interface{}); ok && channels != nil {
+		delete(channels, "qq")
+	}
+	if plugins, ok := ocConfig["plugins"].(map[string]interface{}); ok && plugins != nil {
+		if entries, ok := plugins["entries"].(map[string]interface{}); ok && entries != nil {
+			delete(entries, "qq")
+		}
+		if installs, ok := plugins["installs"].(map[string]interface{}); ok && installs != nil {
+			delete(installs, "qq")
+		}
+	}
+}
+
+func backupOpenClawConfigRaw(cfg *config.Config) ([]byte, error) {
+	cfgPath := filepath.Join(cfg.OpenClawDir, "openclaw.json")
+	data, err := os.ReadFile(cfgPath)
+	if err != nil {
+		if os.IsNotExist(err) {
+			return nil, nil
+		}
+		return nil, err
+	}
+	return data, nil
+}
+
+func restoreOpenClawConfigRaw(cfg *config.Config, data []byte) error {
+	cfgPath := filepath.Join(cfg.OpenClawDir, "openclaw.json")
+	if data == nil {
+		if err := os.Remove(cfgPath); err != nil && !os.IsNotExist(err) {
+			return err
+		}
+		return nil
+	}
+	if err := os.MkdirAll(filepath.Dir(cfgPath), 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(cfgPath, data, 0644)
+}
+
+func qqChannelFlagPath(cfg *config.Config) string {
+	return filepath.Join(cfg.DataDir, "qq-channel-enabled.flag")
+}
+
+func markQQChannelManaged(cfg *config.Config) error {
+	if err := os.MkdirAll(cfg.DataDir, 0755); err != nil {
+		return err
+	}
+	return os.WriteFile(qqChannelFlagPath(cfg), []byte("managed\n"), 0644)
+}
+
+func clearQQChannelManaged(cfg *config.Config) {
+	_ = os.Remove(qqChannelFlagPath(cfg))
+}
+
+func restartOpenClawGateway(cfg *config.Config, procMgr *process.Manager) error {
+	if procMgr != nil {
+		return procMgr.Restart()
+	}
+	writeRestartSignal(cfg, "qq channel setup")
+	return nil
 }
 
 // OpenClawInstance 检测到的 OpenClaw 实例
@@ -70,6 +257,21 @@ func detectCmd(name string, args ...string) string {
 		return ""
 	}
 	return strings.TrimSpace(string(out))
+}
+
+func detectPythonVersion() string {
+	return detectPythonVersionWith(func(name string, args ...string) string {
+		return detectCmd(name, args...)
+	})
+}
+
+func detectPythonVersionWith(run func(string, ...string) string) string {
+	for _, candidate := range [][]string{{"python3", "--version"}, {"python", "--version"}, {"py", "--version"}} {
+		if out := run(candidate[0], candidate[1:]...); out != "" {
+			return out
+		}
+	}
+	return ""
 }
 
 func isDockerContainerRunning(name string) bool {
@@ -123,7 +325,7 @@ func GetSoftwareList(cfg *config.Config) gin.HandlerFunc {
 		})
 
 		// Python
-		pythonVer := detectCmd("python3", "--version")
+		pythonVer := detectPythonVersion()
 		list = append(list, SoftwareInfo{
 			ID: "python", Name: "Python 3", Description: "Python 运行时",
 			Version: pythonVer, Installed: pythonVer != "", Installable: true,
@@ -187,11 +389,316 @@ func GetSoftwareList(cfg *config.Config) gin.HandlerFunc {
 	}
 }
 
+func GetQQChannelState(cfg *config.Config) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		state := readQQChannelState(cfg)
+		c.JSON(http.StatusOK, gin.H{"ok": true, "state": state})
+	}
+}
+
+func SetupQQChannel(cfg *config.Config, tm *taskman.Manager, procMgr *process.Manager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if !cfg.OpenClawInstalled() {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "请先安装 OpenClaw，再安装 QQ 通道"})
+			return
+		}
+		if tm.HasRunningTask("setup_qq_channel") {
+			c.JSON(http.StatusOK, gin.H{"ok": false, "error": "已有 QQ 通道安装任务正在进行中"})
+			return
+		}
+		task := tm.CreateTask("安装 QQ 通道", "setup_qq_channel")
+		go func() {
+			task.AppendLog("🔍 开始检查 QQ 通道依赖")
+			state := readQQChannelState(cfg)
+			if state.PluginInstalled && state.NapCatInstalled && state.Configured {
+				task.AppendLog("✅ QQ 通道组件与配置已存在，跳过安装，仅保持当前状态")
+				tm.FinishTask(task, nil)
+				return
+			}
+			if !state.PluginInstalled || !state.NapCatInstalled {
+				task.AppendLog("📦 开始安装 QQ 插件与 NapCat 组件")
+				var err error
+				if sudoPass := getSudoPass(cfg); sudoPass != "" && runtime.GOOS != "windows" {
+					err = tm.RunScriptWithSudo(task, sudoPass, buildNapCatInstallScript(cfg))
+				} else if runtime.GOOS == "windows" {
+					err = tm.RunScript(task, buildNapCatWindowsInstallScript(cfg))
+				} else {
+					err = tm.RunScript(task, buildNapCatInstallScript(cfg))
+				}
+				if err != nil {
+					tm.FinishTask(task, err)
+					return
+				}
+			}
+			backup, err := backupOpenClawConfigRaw(cfg)
+			if err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("💾 已备份当前 OpenClaw 配置")
+			ocConfig, err := cfg.ReadOpenClawJSON()
+			if err != nil || ocConfig == nil {
+				ocConfig = map[string]interface{}{}
+			}
+			applyQQChannelConfig(ocConfig, qqPluginInstallPath(cfg), false)
+			if err := cfg.WriteOpenClawJSON(ocConfig); err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("📝 已写入 QQ 通道配置（默认未启用）")
+			if err := restartOpenClawGateway(cfg, procMgr); err != nil {
+				_ = restoreOpenClawConfigRaw(cfg, backup)
+				tm.FinishTask(task, fmt.Errorf("OpenClaw 重启失败，已回滚配置: %w", err))
+				return
+			}
+			_ = markQQChannelManaged(cfg)
+			task.AppendLog("🔄 OpenClaw 网关已重启")
+			task.AppendLog("✅ QQ 通道安装完成，请在通道页手动启用并登录 QQ")
+			tm.FinishTask(task, nil)
+		}()
+		c.JSON(http.StatusOK, gin.H{"ok": true, "taskId": task.ID})
+	}
+}
+
+func RepairQQChannel(cfg *config.Config, tm *taskman.Manager, procMgr *process.Manager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		state := readQQChannelState(cfg)
+		if !state.PluginInstalled || !state.NapCatInstalled {
+			c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": "请先完成 QQ 通道安装，再执行修复"})
+			return
+		}
+		if tm.HasRunningTask("repair_qq_channel") {
+			c.JSON(http.StatusOK, gin.H{"ok": false, "error": "已有 QQ 通道修复任务正在进行中"})
+			return
+		}
+		task := tm.CreateTask("修复 QQ 通道配置", "repair_qq_channel")
+		go func() {
+			backup, err := backupOpenClawConfigRaw(cfg)
+			if err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("💾 已备份当前 OpenClaw 配置")
+			ocConfig, err := cfg.ReadOpenClawJSON()
+			if err != nil || ocConfig == nil {
+				ocConfig = map[string]interface{}{}
+			}
+			applyQQChannelConfig(ocConfig, qqPluginInstallPath(cfg), state.Enabled)
+			if err := cfg.WriteOpenClawJSON(ocConfig); err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("🛠️ 已重新写入 QQ 通道配置")
+			if err := restartOpenClawGateway(cfg, procMgr); err != nil {
+				_ = restoreOpenClawConfigRaw(cfg, backup)
+				tm.FinishTask(task, fmt.Errorf("OpenClaw 重启失败，已回滚配置: %w", err))
+				return
+			}
+			_ = markQQChannelManaged(cfg)
+			task.AppendLog("🔄 OpenClaw 网关已重启")
+			tm.FinishTask(task, nil)
+		}()
+		c.JSON(http.StatusOK, gin.H{"ok": true, "taskId": task.ID})
+	}
+}
+
+func CleanupQQChannel(cfg *config.Config, tm *taskman.Manager, procMgr *process.Manager) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if tm.HasRunningTask("cleanup_qq_channel") {
+			c.JSON(http.StatusOK, gin.H{"ok": false, "error": "已有 QQ 通道清理任务正在进行中"})
+			return
+		}
+		task := tm.CreateTask("清理 QQ 通道残留配置", "cleanup_qq_channel")
+		go func() {
+			backup, err := backupOpenClawConfigRaw(cfg)
+			if err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("💾 已备份当前 OpenClaw 配置")
+			ocConfig, err := cfg.ReadOpenClawJSON()
+			if err != nil || ocConfig == nil {
+				ocConfig = map[string]interface{}{}
+			}
+			removeQQChannelConfig(ocConfig)
+			if err := cfg.WriteOpenClawJSON(ocConfig); err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("🧹 已移除 openclaw.json 中的 QQ 配置")
+			if err := restartOpenClawGateway(cfg, procMgr); err != nil {
+				_ = restoreOpenClawConfigRaw(cfg, backup)
+				tm.FinishTask(task, fmt.Errorf("OpenClaw 重启失败，已回滚配置: %w", err))
+				return
+			}
+			clearQQChannelManaged(cfg)
+			task.AppendLog("🔄 OpenClaw 网关已重启")
+			tm.FinishTask(task, nil)
+		}()
+		c.JSON(http.StatusOK, gin.H{"ok": true, "taskId": task.ID})
+	}
+}
+
+func DeleteQQChannel(cfg *config.Config, tm *taskman.Manager, procMgr *process.Manager, pm *plugin.Manager, napcatMon *monitor.NapCatMonitor) gin.HandlerFunc {
+	return func(c *gin.Context) {
+		if tm.HasRunningTask("delete_qq_channel") {
+			c.JSON(http.StatusOK, gin.H{"ok": false, "error": "已有 QQ 通道删除任务正在进行中"})
+			return
+		}
+		task := tm.CreateTask("删除 QQ 通道", "delete_qq_channel")
+		go func() {
+			backup, err := backupOpenClawConfigRaw(cfg)
+			if err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("💾 已备份当前 OpenClaw 配置")
+
+			if napcatMon != nil {
+				napcatMon.Pause()
+			}
+
+			if err := removeNapCatInstall(task.AppendLog, cfg); err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+
+			if pm != nil {
+				if err := pm.UninstallWithProgress("qq", true, task.AppendLog); err != nil {
+					if !strings.Contains(err.Error(), "未安装") {
+						tm.FinishTask(task, fmt.Errorf("卸载 QQ 插件失败: %w", err))
+						return
+					}
+					task.AppendLog("ℹ️ 未检测到 QQ 插件安装记录，跳过插件卸载")
+				}
+			}
+
+			ocConfig, err := cfg.ReadOpenClawJSON()
+			if err != nil || ocConfig == nil {
+				ocConfig = map[string]interface{}{}
+			}
+			removeQQChannelConfig(ocConfig)
+			if err := cfg.WriteOpenClawJSON(ocConfig); err != nil {
+				tm.FinishTask(task, err)
+				return
+			}
+			task.AppendLog("🧹 已清空 openclaw.json 中的 QQ 通道配置")
+
+			clearQQChannelManaged(cfg)
+			task.AppendLog("🧽 已清理 QQ 通道托管标记")
+
+			if err := restartOpenClawGateway(cfg, procMgr); err != nil {
+				_ = restoreOpenClawConfigRaw(cfg, backup)
+				tm.FinishTask(task, fmt.Errorf("OpenClaw 重启失败，已回滚配置: %w", err))
+				return
+			}
+			task.AppendLog("🔄 OpenClaw 网关已重启")
+			task.AppendLog("✅ QQ 通道、NapCat、插件与相关配置已删除")
+			tm.FinishTask(task, nil)
+		}()
+		c.JSON(http.StatusOK, gin.H{"ok": true, "taskId": task.ID, "message": "QQ 通道删除任务已创建，请在消息中心查看进度"})
+	}
+}
+
+func removeNapCatInstall(logf func(string), cfg *config.Config) error {
+	if runtime.GOOS == "windows" {
+		monitor.StopNapCatPlatform()
+		napcatDir := getNapCatShellDir(cfg)
+		if strings.TrimSpace(napcatDir) == "" {
+			if logf != nil {
+				logf("ℹ️ 未检测到 NapCat Shell 安装目录，跳过 NapCat 删除")
+			}
+			return nil
+		}
+		if logf != nil {
+			logf("🗑️ 正在删除 NapCat Shell 安装目录")
+		}
+		if err := os.RemoveAll(napcatDir); err != nil {
+			return fmt.Errorf("删除 NapCat Shell 目录失败: %w", err)
+		}
+		return nil
+	}
+
+	if logf != nil {
+		logf("🛑 正在停止并删除 NapCat Docker 容器")
+	}
+	commands := [][]string{
+		{"rm", "-f", "openclaw-qq"},
+		{"volume", "rm", "-f", "napcat-qq-session", "napcat-config"},
+	}
+	for _, args := range commands {
+		cmd := exec.Command("docker", args...)
+		if out, err := cmd.CombinedOutput(); err != nil {
+			msg := strings.TrimSpace(string(out))
+			if msg == "" {
+				msg = err.Error()
+			}
+			if strings.Contains(msg, "No such container") || strings.Contains(msg, "No such volume") {
+				continue
+			}
+			return fmt.Errorf("docker %s 失败: %s", strings.Join(args, " "), msg)
+		}
+	}
+	return nil
+}
+
 func boolStatus(installed bool) string {
 	if installed {
 		return "installed"
 	}
 	return "not_installed"
+}
+
+func nodeMajorVersion(ver string) int {
+	v := strings.TrimSpace(strings.TrimPrefix(ver, "v"))
+	if v == "" {
+		return -1
+	}
+	parts := strings.Split(v, ".")
+	if len(parts) == 0 {
+		return -1
+	}
+	major, err := strconv.Atoi(parts[0])
+	if err != nil {
+		return -1
+	}
+	return major
+}
+
+func formatOpenClawManualPrerequisiteError(platform, nodeVer, npmVer, gitVer string) error {
+	if platform != "windows" && platform != "darwin" {
+		return nil
+	}
+	label := platform
+	if platform == "darwin" {
+		label = "macOS"
+	}
+	missing := make([]string, 0, 3)
+	if nodeVer == "" {
+		missing = append(missing, "Node.js (>=20) https://nodejs.org")
+	} else if nodeMajorVersion(nodeVer) < 20 {
+		missing = append(missing, fmt.Sprintf("Node.js >=20（当前 %s） https://nodejs.org", nodeVer))
+	}
+	if npmVer == "" {
+		missing = append(missing, "npm（需随 Node.js 一起可用） https://nodejs.org")
+	}
+	if gitVer == "" {
+		missing = append(missing, "Git https://git-scm.com/downloads")
+	}
+	if len(missing) == 0 {
+		return nil
+	}
+	return fmt.Errorf("检测到 %s 平台缺少前置依赖：%s。为避免一键安装中途报错，请先手动安装后再执行 OpenClaw 安装", label, strings.Join(missing, "；"))
+}
+
+func ensureOpenClawManualPrerequisites() error {
+	if runtime.GOOS != "windows" && runtime.GOOS != "darwin" {
+		return nil
+	}
+	nodeVer := detectCmd("node", "--version")
+	npmVer := detectCmd("npm", "--version")
+	gitVer := detectCmd("git", "--version")
+	return formatOpenClawManualPrerequisiteError(runtime.GOOS, nodeVer, npmVer, gitVer)
 }
 
 func detectOpenClawVersion(cfg *config.Config) string {
@@ -839,6 +1346,10 @@ echo "✅ $(python3 --version) 安装完成"
 `
 			}
 		case "openclaw":
+			if err := ensureOpenClawManualPrerequisites(); err != nil {
+				c.JSON(http.StatusBadRequest, gin.H{"ok": false, "error": err.Error()})
+				return
+			}
 			taskName = "安装 OpenClaw"
 			if runtime.GOOS == "windows" {
 				script = `
@@ -948,7 +1459,7 @@ if (-not $nodeCheck) {
     }
 
     if ($downloaded) {
-      $installProc = Start-Process msiexec.exe -ArgumentList "/i", "`"$msiPath`"", "/qn", "/norestart" -Wait -PassThru
+      $installProc = Start-Process msiexec.exe -ArgumentList @('/i', $msiPath, '/qn', '/norestart') -Wait -PassThru
       if ($installProc.ExitCode -ne 0) {
         Write-Output "⚠️ MSI 安装返回码: $($installProc.ExitCode)"
       }
@@ -1056,11 +1567,6 @@ if (-not (Test-Path $openclawConfig)) {
   "meta": {
     "version": "$ocVer",
     "lastTouchedVersion": "$ocVer"
-  },
-  "channels": {
-    "qq": {
-      "enabled": false
-    }
   },
   "gateway": {
     "mode": "local",
@@ -1208,92 +1714,6 @@ echo "✅ OpenClaw $(openclaw --version 2>/dev/null || echo '已安装') 安装�
 # 4. Initialize config
 echo "📝 初始化配置..."
 openclaw init 2>/dev/null || true
-
-# 5. Install QQ plugin (OneBot11 channel) if not present
-# Robust OpenClaw dir resolution for sudo/service environments:
-# - avoid empty HOME -> /.openclaw
-# - auto-fix legacy relative path (.openclaw)
-OPENCLAW_DIR="${OPENCLAW_DIR:-}"
-if [ -z "$OPENCLAW_DIR" ] || [ "$OPENCLAW_DIR" = "/" ] || [ "$OPENCLAW_DIR" = ".openclaw" ]; then
-  if [ -n "${SUDO_USER:-}" ] && command -v dscl &>/dev/null; then
-    UHOME=$(dscl . -read "/Users/${SUDO_USER}" NFSHomeDirectory 2>/dev/null | awk '{print $2}')
-  fi
-  if [ -z "${UHOME:-}" ]; then
-    UHOME="${HOME:-/var/root}"
-  fi
-  OPENCLAW_DIR="${UHOME}/.openclaw"
-fi
-case "$OPENCLAW_DIR" in
-  /*) ;;
-  *) OPENCLAW_DIR="${HOME:-/var/root}/$OPENCLAW_DIR" ;;
-esac
-QQ_EXT_DIR="$OPENCLAW_DIR/extensions/qq"
-if [ ! -d "$QQ_EXT_DIR" ]; then
-  echo "📥 安装 QQ (OneBot11) 通道插件..."
-  mkdir -p "$OPENCLAW_DIR/extensions"
-  QQ_TGZ=$(mktemp)
-  if curl -fsSL "http://39.102.53.188:16198/clawpanel/bin/qq-plugin.tgz" -o "$QQ_TGZ" 2>/dev/null && \
-     tar xzf "$QQ_TGZ" -C "$OPENCLAW_DIR/extensions/" && \
-     [ -d "$QQ_EXT_DIR" ]; then
-    chown -R root:root "$QQ_EXT_DIR" 2>/dev/null || true
-    echo "✅ QQ 插件安装完成"
-  else
-    echo "❌ QQ 个人号插件安装失败，无法继续配置 QQ 通道"
-    rm -f "$QQ_TGZ"
-    exit 1
-  fi
-  rm -f "$QQ_TGZ"
-fi
-
-if [ ! -d "$QQ_EXT_DIR" ]; then
-  echo "❌ QQ 个人号插件未安装，无法继续安装 NapCat"
-  exit 1
-fi
-
-# 6. Ensure gateway.mode=local and channels.qq in openclaw.json
-OC_CFG="$OPENCLAW_DIR/openclaw.json"
-if [ -f "$OC_CFG" ] && command -v python3 &>/dev/null; then
-  python3 -c "
-import json, sys
-try:
-    with open('$OC_CFG') as f:
-        cfg = json.load(f)
-except:
-    cfg = {}
-changed = False
-# Ensure gateway.mode
-gw = cfg.setdefault('gateway', {})
-if gw.get('mode') != 'local':
-    gw['mode'] = 'local'
-    changed = True
-# Ensure channels.qq (the QQ plugin reads wsUrl from channels.qq config)
-ch = cfg.setdefault('channels', {})
-qq = ch.setdefault('qq', {})
-if not qq.get('wsUrl'):
-    qq['wsUrl'] = 'ws://127.0.0.1:3001'
-    changed = True
-if 'enabled' not in qq:
-    qq['enabled'] = True
-    changed = True
-# Ensure plugins.entries.qq
-pl = cfg.setdefault('plugins', {})
-ent = pl.setdefault('entries', {})
-if 'qq' not in ent:
-    ent['qq'] = {'enabled': True}
-    changed = True
-# Ensure plugins.installs.qq
-ins = pl.setdefault('installs', {})
-if 'qq' not in ins:
-    ins['qq'] = {'installPath': '$QQ_EXT_DIR', 'source': 'archive', 'version': '1.0.0'}
-    changed = True
-if changed:
-    with open('$OC_CFG', 'w') as f:
-        json.dump(cfg, f, indent=2)
-    print('✅ openclaw.json 配置已更新')
-else:
-    print('✅ openclaw.json 配置无需更新')
-" 2>/dev/null || echo "⚠️ 配置自动更新跳过"
-fi
 
 echo "✅ 全部完成"
 `

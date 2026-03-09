@@ -1,13 +1,294 @@
 import { useEffect, useState, useCallback, useRef } from 'react';
 import { useNavigate, useOutletContext, useSearchParams } from 'react-router-dom';
 import { api } from '../lib/api';
-import { Radio, Wifi, WifiOff, QrCode, Key, Zap, UserCheck, Check, X, Power, Loader2, RefreshCw, LogOut, Sparkles, Download, Package, Wrench, Search, Copy, CheckCircle, AlertTriangle, AlertCircle } from 'lucide-react';
+import { Radio, Wifi, WifiOff, QrCode, Key, Zap, UserCheck, Check, X, Power, Loader2, RefreshCw, LogOut, Sparkles, Download, Package, Wrench, Search, Copy, CheckCircle, AlertTriangle, AlertCircle, Trash2 } from 'lucide-react';
 import { useI18n } from '../i18n';
+
+type ChannelFieldSection = 'default' | 'access' | 'conversation' | 'advanced';
+
+type ChannelConfigField = {
+  key: string;
+  label: string;
+  type: 'text' | 'password' | 'toggle' | 'number' | 'select' | 'textarea';
+  options?: string[];
+  placeholder?: string;
+  help?: string;
+  defaultValue?: string | number | boolean;
+  section?: ChannelFieldSection;
+  rows?: number;
+};
 
 type ChannelDef = {
   id: string; label: string; description: string; type: 'builtin' | 'plugin';
-  configFields: { key: string; label: string; type: 'text' | 'password' | 'toggle' | 'number' | 'select'; options?: string[]; placeholder?: string; help?: string }[];
+  configFields: ChannelConfigField[];
   loginMethods?: ('qrcode' | 'quick' | 'password')[];
+};
+
+type FeishuDMDiagnosis = {
+  configuredDmScope?: string;
+  effectiveDmScope: string;
+  recommendedDmScope: string;
+  defaultAgent: string;
+  scannedAgentIds?: string[];
+  accountCount: number;
+  accountIds?: string[];
+  defaultAccount?: string;
+  dmPolicy?: string;
+  threadSession?: boolean;
+  unsupportedChannelDmScope?: string;
+  sessionFilePath?: string;
+  sessionIndexExists?: boolean;
+  feishuSessionCount?: number;
+  feishuSessionKeys?: string[];
+  hasSharedMainSessionKey?: boolean;
+  mainSessionKey?: string;
+};
+
+function isPlainObject(value: any): value is Record<string, any> {
+  return !!value && typeof value === 'object' && !Array.isArray(value);
+}
+
+function deepClone<T>(value: T): T {
+  return JSON.parse(JSON.stringify(value ?? {}));
+}
+
+function getNestedValue(raw: any, path: string): any {
+  return path.split('.').reduce<any>((acc, key) => (isPlainObject(acc) ? acc[key] : undefined), raw);
+}
+
+function setNestedValue(raw: Record<string, any>, path: string, value: any) {
+  const keys = path.split('.');
+  let cur: Record<string, any> = raw;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const key = keys[i];
+    if (!isPlainObject(cur[key])) cur[key] = {};
+    cur = cur[key];
+  }
+  cur[keys[keys.length - 1]] = value;
+}
+
+function deleteNestedValue(raw: Record<string, any>, path: string) {
+  const keys = path.split('.');
+  let cur: Record<string, any> | undefined = raw;
+  for (let i = 0; i < keys.length - 1; i++) {
+    const key = keys[i];
+    if (!isPlainObject(cur?.[key])) return;
+    cur = cur[key];
+  }
+  if (!cur) return;
+  delete cur[keys[keys.length - 1]];
+}
+
+function listFeishuRawAccountIDs(cfg: any): string[] {
+  const accounts = isPlainObject(cfg?.accounts) ? cfg.accounts : {};
+  return Object.keys(accounts).map(id => id.trim()).filter(Boolean).sort((a, b) => a.localeCompare(b));
+}
+
+function findFeishuMirroredDefaultAccount(cfg: any): string {
+  const topAppId = String(cfg?.appId || '').trim();
+  const topAppSecret = String(cfg?.appSecret || '').trim();
+  if (!topAppId || !topAppSecret) return '';
+  const accounts = isPlainObject(cfg?.accounts) ? cfg.accounts : {};
+  let matchedAccount = '';
+  for (const accountId of listFeishuRawAccountIDs(cfg)) {
+    const entry = isPlainObject(accounts[accountId]) ? accounts[accountId] : {};
+    if (String(entry.appId || '').trim() !== topAppId) continue;
+    if (String(entry.appSecret || '').trim() !== topAppSecret) continue;
+    if (matchedAccount) return '';
+    matchedAccount = accountId;
+  }
+  return matchedAccount;
+}
+
+function findFeishuEnabledDefaultAccount(cfg: any): string {
+  let matchedAccount = '';
+  for (const accountId of listFeishuRunnableAccountIDs(cfg)) {
+    const entry = getFeishuAccountEntry(cfg, accountId);
+    const parsedEnabled = parseFeishuEnabledValue(entry.enabled);
+    const enabled = typeof parsedEnabled === 'boolean' ? parsedEnabled : hasFeishuRunnableCredentials(entry);
+    if (!enabled) continue;
+    if (matchedAccount) return '';
+    matchedAccount = accountId;
+  }
+  return matchedAccount;
+}
+
+function pickFeishuDefaultAccount(cfg: any): string {
+  const explicit = String(cfg?.defaultAccount || '').trim();
+  const ids = listFeishuRawAccountIDs(cfg);
+  const runnableIds = listFeishuRunnableAccountIDs(cfg);
+  if (explicit) {
+    const hasTopLevelSeed = !!String(cfg?.appId || '').trim() || !!String(cfg?.appSecret || '').trim();
+    if (ids.includes(explicit)) {
+      if (runnableIds.length === 0 || hasFeishuRunnableCredentials(getFeishuAccountEntry(cfg, explicit))) {
+        return explicit;
+      }
+    } else if (runnableIds.length === 0 && hasTopLevelSeed) {
+      return explicit;
+    }
+  }
+  const mirrored = findFeishuMirroredDefaultAccount(cfg);
+  if (mirrored) return mirrored;
+  const enabled = findFeishuEnabledDefaultAccount(cfg);
+  if (enabled) return enabled;
+  if (runnableIds.includes('default')) return 'default';
+  if (runnableIds.length > 0) return runnableIds[0];
+  if (ids.includes('default')) return 'default';
+  return ids[0] || 'default';
+}
+
+function getFeishuAccountEntry(cfg: any, accountId: string): Record<string, any> {
+  return isPlainObject(cfg?.accounts?.[accountId]) ? cfg.accounts[accountId] : {};
+}
+
+function hasFeishuRunnableCredentials(entry: Record<string, any>): boolean {
+  return !!String(entry.appId || '').trim() && !!String(entry.appSecret || '').trim();
+}
+
+function listFeishuRunnableAccountIDs(cfg: any): string[] {
+  return listFeishuRawAccountIDs(cfg).filter(accountId => hasFeishuRunnableCredentials(getFeishuAccountEntry(cfg, accountId)));
+}
+
+function parseFeishuEnabledValue(value: any): boolean | undefined {
+  if (typeof value === 'boolean') return value;
+  if (typeof value === 'number') {
+    if (value === 1) return true;
+    if (value === 0) return false;
+    return undefined;
+  }
+  if (typeof value !== 'string') return undefined;
+  const normalized = value.trim().toLowerCase();
+  if (['1', 't', 'true'].includes(normalized)) return true;
+  if (['0', 'f', 'false'].includes(normalized)) return false;
+  return undefined;
+}
+
+function isFeishuAccountEnabled(cfg: any, accountId: string): boolean {
+  const defaultAccount = pickFeishuDefaultAccount(cfg);
+  if (!accountId) return false;
+  const entry = getFeishuAccountEntry(cfg, accountId);
+  if (accountId === defaultAccount) return hasFeishuRunnableCredentials(entry);
+  const parsedEnabled = parseFeishuEnabledValue(entry.enabled);
+  if (typeof parsedEnabled === 'boolean') return parsedEnabled;
+  return hasFeishuRunnableCredentials(entry);
+}
+
+function listFeishuAccountIDs(cfg: any): string[] {
+  const ids = listFeishuRawAccountIDs(cfg);
+  const defaultAccount = pickFeishuDefaultAccount(cfg);
+  return ids.sort((a, b) => {
+    if (a === defaultAccount) return -1;
+    if (b === defaultAccount) return 1;
+    const aEnabled = isFeishuAccountEnabled(cfg, a);
+    const bEnabled = isFeishuAccountEnabled(cfg, b);
+    if (aEnabled !== bEnabled) return aEnabled ? -1 : 1;
+    return a.localeCompare(b);
+  });
+}
+
+function hasFeishuAdvancedAccounts(cfg: any): boolean {
+  return listFeishuAccountIDs(cfg).length > 0;
+}
+
+function countEnabledFeishuAccounts(cfg: any): number {
+  return listFeishuAccountIDs(cfg).filter(accountId => isFeishuAccountEnabled(cfg, accountId)).length;
+}
+
+function ensureFeishuAccountEntry(draft: any, accountId: string): Record<string, any> {
+  if (!isPlainObject(draft.accounts)) draft.accounts = {};
+  if (!isPlainObject(draft.accounts[accountId])) draft.accounts[accountId] = {};
+  return draft.accounts[accountId];
+}
+
+function syncFeishuTopLevelMirror(draft: any) {
+  const defaultAccount = pickFeishuDefaultAccount(draft);
+  if (!defaultAccount) {
+    delete draft.appId;
+    delete draft.appSecret;
+    delete draft.defaultAccount;
+    return;
+  }
+  draft.defaultAccount = defaultAccount;
+  const entry = ensureFeishuAccountEntry(draft, defaultAccount);
+  entry.enabled = true;
+  const appId = String(entry.appId || '').trim();
+  const appSecret = String(entry.appSecret || '').trim();
+  if (appId) draft.appId = appId;
+  else delete draft.appId;
+  if (appSecret) draft.appSecret = appSecret;
+  else delete draft.appSecret;
+}
+
+function applyFeishuDefaultOnlyMode(draft: any) {
+  const defaultAccount = pickFeishuDefaultAccount(draft);
+  if (!defaultAccount) return;
+  const defaultEntry = ensureFeishuAccountEntry(draft, defaultAccount);
+  if (!defaultEntry.appId && draft.appId) defaultEntry.appId = draft.appId;
+  if (!defaultEntry.appSecret && draft.appSecret) defaultEntry.appSecret = draft.appSecret;
+  for (const accountId of listFeishuAccountIDs(draft)) {
+    const entry = ensureFeishuAccountEntry(draft, accountId);
+    entry.enabled = accountId === defaultAccount;
+  }
+  syncFeishuTopLevelMirror(draft);
+}
+
+function applyFeishuMultiAccountMode(draft: any) {
+  const defaultAccount = pickFeishuDefaultAccount(draft);
+  if (!defaultAccount) return;
+  const defaultEntry = ensureFeishuAccountEntry(draft, defaultAccount);
+  if (!defaultEntry.appId && draft.appId) defaultEntry.appId = draft.appId;
+  if (!defaultEntry.appSecret && draft.appSecret) defaultEntry.appSecret = draft.appSecret;
+  defaultEntry.enabled = true;
+  syncFeishuTopLevelMirror(draft);
+}
+
+function resolveFeishuSimpleCredentials(cfg: any): { appId: string; appSecret: string } {
+  const appId = String(cfg?.appId || '').trim();
+  const appSecret = String(cfg?.appSecret || '').trim();
+  if (appId || appSecret) return { appId, appSecret };
+  const defaultAccount = pickFeishuDefaultAccount(cfg);
+  const entry = getFeishuAccountEntry(cfg, defaultAccount);
+  return {
+    appId: String(entry.appId || '').trim(),
+    appSecret: String(entry.appSecret || '').trim(),
+  };
+}
+
+function formatCommaList(value: any): string {
+  if (Array.isArray(value)) {
+    return value.map(item => String(item || '').trim()).filter(Boolean).join(', ');
+  }
+  return String(value || '').trim();
+}
+
+function parseDelimitedList(value: string): string[] {
+  return value
+    .split(/[\n,，]+/)
+    .map(item => item.trim())
+    .filter(Boolean)
+    .filter((item, index, arr) => arr.indexOf(item) === index);
+}
+
+function formatChannelFieldDefaultValue(value: string | number | boolean | undefined): string {
+  if (value === undefined) return '';
+  if (value === true) return '开启';
+  if (value === false) return '关闭';
+  return String(value);
+}
+
+const FEISHU_FIELD_SECTIONS: Record<Exclude<ChannelFieldSection, 'default'>, { title: string; description: string }> = {
+  access: {
+    title: '接入与准入策略',
+    description: '优先确定域名、群聊/私聊准入和 @ 触发规则，再决定是否启用群白名单。',
+  },
+  conversation: {
+    title: '对话与输出体验',
+    description: '控制回复形态、话题拆分、页脚信息与名称解析等会话体验。',
+  },
+  advanced: {
+    title: '高级兼容参数',
+    description: '补齐高频兼容字段；更深层能力继续通过 Raw JSON 或插件原生配置扩展。',
+  },
 };
 
 const CHANNEL_DEFS: ChannelDef[] = [
@@ -35,10 +316,13 @@ const CHANNEL_DEFS: ChannelDef[] = [
     ] },
   { id: 'whatsapp', label: 'WhatsApp', description: 'Baileys QR扫码配对', type: 'builtin', loginMethods: ['qrcode'],
     configFields: [{ key: 'dmPolicy', label: 'DM策略', type: 'select', options: ['pairing','open','allowlist'] }] },
-  { id: 'telegram', label: 'Telegram', description: 'Bot API via grammŸ，支持群组', type: 'builtin',
+  { id: 'telegram', label: 'Telegram', description: 'Telegram Bot 通道插件', type: 'plugin',
     configFields: [
-      { key: 'token', label: 'Bot Token', type: 'password', placeholder: '123456:ABC-DEF...' },
-      { key: 'webhookUrl', label: 'Webhook URL', type: 'text' },
+      { key: 'botToken', label: 'Bot Token', type: 'password', placeholder: '123456:ABC-DEF...', help: '从 @BotFather 获取的 Telegram Bot Token' },
+      { key: 'dmPolicy', label: '私聊准入策略', type: 'select', options: ['pairing', 'open', 'allowlist'], help: 'pairing = 首次私聊需配对批准；open = 所有私聊直接可用；allowlist = 仅白名单', defaultValue: 'pairing' },
+      { key: 'allowFrom', label: '私聊白名单', type: 'textarea', rows: 3, placeholder: '123456789, 987654321', help: '仅 dmPolicy=allowlist 时生效；支持英文逗号、中文逗号或换行分隔' },
+      { key: 'groupPolicy', label: '群聊准入策略', type: 'select', options: ['allowlist', 'open'], help: 'allowlist = 仅允许白名单中的发送者；open = 群内任何人都可触发（通常仍需提及）', defaultValue: 'allowlist' },
+      { key: 'groupAllowFrom', label: '群聊白名单', type: 'textarea', rows: 3, placeholder: '123456789, 987654321', help: '仅 groupPolicy=allowlist 时生效；支持英文逗号、中文逗号或换行分隔' },
     ] },
   { id: 'discord', label: 'Discord', description: 'Discord Bot API + Gateway', type: 'builtin',
     configFields: [
@@ -76,40 +360,48 @@ const CHANNEL_DEFS: ChannelDef[] = [
   // Plugin channels
   { id: 'feishu', label: '飞书 / Lark', description: '飞书机器人 WebSocket (插件)', type: 'plugin',
     configFields: [
-      { key: 'appId', label: 'App ID', type: 'text' },
-      { key: 'appSecret', label: 'App Secret', type: 'password' },
-      { key: 'streaming', label: '流式卡片输出', type: 'toggle', help: '仅飞书官方版支持，开启后回复以流式卡片形式呈现' },
-      { key: 'threadSession', label: '话题独立上下文', type: 'toggle', help: '仅飞书官方版支持，每个话题拥有独立会话并可并行' },
-      { key: 'replyInThread', label: '话题内回复', type: 'toggle', help: '仅 ClawTeam 版支持，优先在话题内回复' },
-      { key: 'typingIndicator', label: '输入中提示', type: 'toggle', help: '仅 ClawTeam 版支持' },
-      { key: 'resolveSenderNames', label: '解析发送者名称', type: 'toggle', help: '仅 ClawTeam 版支持，自动解析飞书用户显示名' },
-      { key: 'dynamicAgentCreation', label: '动态创建 Agent', type: 'toggle', help: '仅 ClawTeam 版支持，按场景动态创建 Agent' },
+      { key: 'domain', label: '站点域（Domain）', type: 'select', options: ['feishu', 'lark'], help: '国际版 Lark 场景可切到 lark；不确定时保持 feishu', defaultValue: 'feishu', section: 'access' },
+      { key: 'requireMention', label: '群聊回复策略', type: 'select', options: ['true', 'false', 'open'], help: 'true = 仅 @ 机器人；false = 放宽触发；open = 以插件支持的开放模式处理', defaultValue: 'true', section: 'access' },
+      { key: 'groupPolicy', label: '群组准入策略', type: 'select', options: ['open', 'allowlist', 'closed'], help: 'open = 所有群可用；allowlist = 仅白名单；closed = 禁止群聊', defaultValue: 'open', section: 'access' },
+      { key: 'dmPolicy', label: '私聊准入策略', type: 'select', options: ['pairing', 'open', 'allowlist'], help: 'pairing = 需先配对；open = 所有私聊可用；allowlist = 仅白名单', defaultValue: 'pairing', section: 'access' },
+      { key: 'groupAllowFrom', label: '群聊白名单', type: 'textarea', placeholder: 'oc_xxx, oc_yyy', help: '支持英文逗号、中文逗号或换行分隔；仅 groupPolicy=allowlist 时生效，保存时会写成数组', section: 'access', rows: 3 },
+      { key: 'streaming', label: '流式卡片输出', type: 'toggle', help: '仅飞书官方版支持，开启后回复以流式卡片形式呈现', section: 'conversation' },
+      { key: 'threadSession', label: '话题独立上下文', type: 'toggle', help: '仅飞书官方版支持，每个话题拥有独立会话并可并行', section: 'conversation' },
+      { key: 'footer.elapsed', label: '显示耗时页脚', type: 'toggle', help: '飞书官方文档已明确给出配置命令；其他版本若不识别会直接忽略', section: 'conversation' },
+      { key: 'footer.status', label: '显示状态页脚', type: 'toggle', help: '飞书官方文档已明确给出配置命令；其他版本若不识别会直接忽略', section: 'conversation' },
+      { key: 'replyInThread', label: '话题内回复', type: 'toggle', help: '仅 ClawTeam 版支持，优先在话题内回复', section: 'conversation' },
+      { key: 'typingIndicator', label: '输入中提示', type: 'toggle', help: '仅 ClawTeam 版支持', section: 'conversation' },
+      { key: 'resolveSenderNames', label: '解析发送者名称', type: 'toggle', help: '仅 ClawTeam 版支持，自动解析飞书用户显示名', section: 'conversation' },
+      { key: 'dynamicAgentCreation', label: '动态创建 Agent', type: 'toggle', help: '仅 ClawTeam 版支持，按场景动态创建 Agent', section: 'conversation' },
+      { key: 'connectionMode', label: '连接模式', type: 'text', placeholder: 'websocket', help: 'ClawTeam 版现有配置基线常见为 websocket；官方版若未使用该字段可留空', defaultValue: 'websocket', section: 'advanced' },
+      { key: 'historyLimit', label: '历史消息回放上限', type: 'number', placeholder: '300', help: 'gap analysis 中常见默认值为 300；留空表示交给插件默认', defaultValue: 300, section: 'advanced' },
+      { key: 'mediaMaxMb', label: '媒体大小上限（MB）', type: 'number', placeholder: '5', help: 'gap analysis 中常见默认值为 5；留空表示交给插件默认', defaultValue: 5, section: 'advanced' },
     ] },
   { id: 'qqbot', label: 'QQ 官方机器人', description: 'QQ开放平台官方Bot API (插件)', type: 'plugin',
     configFields: [
-      { key: 'appId', label: 'App ID', type: 'text' },
-      { key: 'clientSecret', label: 'Client Secret', type: 'password' },
+      { key: 'appId', label: 'App ID', type: 'text', help: 'QQ 开放平台应用 ID' },
+      { key: 'token', label: 'Token', type: 'password', help: 'QQ 官方机器人 Token' },
+      { key: 'appSecret', label: 'App Secret', type: 'password', help: 'QQ 官方机器人 App Secret' },
     ] },
   { id: 'dingtalk', label: '钉钉', description: '钉钉机器人 (插件)', type: 'plugin',
     configFields: [
-      { key: 'clientId', label: 'Client ID', type: 'text' },
-      { key: 'clientSecret', label: 'Client Secret', type: 'password' },
+      { key: 'clientId', label: 'Client ID', type: 'text', help: '钉钉应用 Client ID' },
+      { key: 'clientSecret', label: 'Client Secret', type: 'password', help: '钉钉应用 Client Secret' },
     ] },
   { id: 'wecom', label: '企业微信（智能机器人）', description: '企业微信智能机器人，被动回复、群聊友好', type: 'plugin',
     configFields: [
-      { key: 'webhookPath', label: 'Webhook Path', type: 'text', placeholder: '/wecom' },
-      { key: 'token', label: 'Token', type: 'password' },
+      { key: 'webhookPath', label: 'Webhook Path', type: 'text', placeholder: '/wecom', help: '保持默认一般即可' },
+      { key: 'token', label: 'Token', type: 'password', help: '企业微信回调配置中的 Token' },
       { key: 'encodingAESKey', label: 'EncodingAESKey', type: 'password', help: '43 位字符' },
     ] },
   { id: 'wecom-app', label: '企业微信（自建应用）', description: '企业微信自建应用，支持更完整 API 与微信入口', type: 'plugin',
     configFields: [
-      { key: 'webhookPath', label: 'Webhook Path', type: 'text', placeholder: '/wecom-app' },
-      { key: 'token', label: 'Token', type: 'password' },
+      { key: 'webhookPath', label: 'Webhook Path', type: 'text', placeholder: '/wecom-app', help: '保持默认一般即可' },
+      { key: 'token', label: 'Token', type: 'password', help: '企业微信回调配置中的 Token' },
       { key: 'encodingAESKey', label: 'EncodingAESKey', type: 'password', help: '43 位字符' },
-      { key: 'corpId', label: 'Corp ID', type: 'text' },
-      { key: 'corpSecret', label: 'Corp Secret', type: 'password' },
-      { key: 'agentId', label: 'Agent ID', type: 'text' },
-      { key: 'apiBaseUrl', label: 'API Base URL', type: 'text', placeholder: 'https://qyapi.weixin.qq.com', help: '可选；VPS 代理时可填写' },
+      { key: 'corpId', label: 'Corp ID', type: 'text', help: '企业 ID' },
+      { key: 'corpSecret', label: 'Corp Secret', type: 'password', help: '应用 Secret' },
+      { key: 'agentId', label: 'Agent ID', type: 'text', help: '应用 Agent ID' },
     ] },
   { id: 'msteams', label: 'Microsoft Teams', description: 'Bot Framework (插件)', type: 'plugin',
     configFields: [
@@ -140,7 +432,7 @@ const CHANNEL_DEFS: ChannelDef[] = [
 ];
 
 const CHANNEL_REQUIRED_FIELDS: Record<string, string[]> = {
-  telegram: ['token'],
+  telegram: ['botToken'],
   discord: ['token', 'applicationId'],
   irc: ['server', 'nick', 'channels'],
   slack: ['appToken', 'botToken'],
@@ -148,7 +440,7 @@ const CHANNEL_REQUIRED_FIELDS: Record<string, string[]> = {
   googlechat: ['serviceAccountKey', 'webhookUrl'],
   bluebubbles: ['serverUrl', 'password'],
   feishu: ['appId', 'appSecret'],
-  qqbot: ['appId', 'clientSecret'],
+  qqbot: ['appId', 'token', 'appSecret'],
   dingtalk: ['clientId', 'clientSecret'],
   wecom: ['token', 'encodingAESKey'],
   'wecom-app': ['token', 'encodingAESKey', 'corpId', 'corpSecret', 'agentId'],
@@ -158,7 +450,6 @@ const CHANNEL_REQUIRED_FIELDS: Record<string, string[]> = {
   matrix: ['homeserverUrl', 'accessToken'],
   twitch: ['username', 'oauthToken', 'channels'],
 };
-
 // 飞书双版本：读取当前启用的变体
 function getActiveFeishuVariant(ocConfig: any): 'official' | 'clawteam' | null {
   const entries = ocConfig?.plugins?.entries || {};
@@ -177,7 +468,6 @@ function getFeishuPluginEntryId(ocConfig: any): string {
 function isQQPluginInstalled(installedPlugins: any[]) {
   return installedPlugins.some((p: any) => p.id === 'qq');
 }
-
 // Determine channel status: 'enabled' (green), 'configured' (red/orange), 'unconfigured' (gray)
 function getChannelStatus(ch: ChannelDef, ocConfig: any): 'enabled' | 'configured' | 'unconfigured' {
   const chConf = ocConfig?.channels?.[ch.id] || {};
@@ -188,9 +478,15 @@ function getChannelStatus(ch: ChannelDef, ocConfig: any): 'enabled' | 'configure
     : (chConf.enabled || pluginConf.enabled);
   // Check if any config field has a value
   const hasConfig = ch.configFields.some(f => {
-    const v = chConf[f.key];
+    const v = getNestedValue(chConf, f.key);
     return v !== undefined && v !== null && v !== '';
-  });
+  }) || (
+    ch.id === 'feishu' && (
+      !!String(chConf?.appId || '').trim()
+      || !!String(chConf?.appSecret || '').trim()
+      || hasFeishuAdvancedAccounts(chConf)
+    )
+  );
   if (isEnabled) return 'enabled';
   if (hasConfig) return 'configured';
   return 'unconfigured';
@@ -242,7 +538,16 @@ export default function Channels() {
   const [diagnoseResult, setDiagnoseResult] = useState<any>(null);
   const [restarting, setRestarting] = useState(false);
   const [installedPlugins, setInstalledPlugins] = useState<any[]>([]);
+  const [installingChannelPlugin, setInstallingChannelPlugin] = useState<string | null>(null);
+  const [channelDrafts, setChannelDrafts] = useState<Record<string, any>>({});
+  const [channelFieldTextDrafts, setChannelFieldTextDrafts] = useState<Record<string, string>>({});
+  const [feishuAdvancedAccounts, setFeishuAdvancedAccounts] = useState(false);
+  const [feishuActiveAccountId, setFeishuActiveAccountId] = useState('default');
+  const [feishuNewAccountId, setFeishuNewAccountId] = useState('');
+  const [feishuDmDiagnosis, setFeishuDmDiagnosis] = useState<FeishuDMDiagnosis | null>(null);
+  const [loadingFeishuDmDiagnosis, setLoadingFeishuDmDiagnosis] = useState(false);
   const qrPollRef = useRef<ReturnType<typeof setInterval> | null>(null);
+  const feishuAccountModeInitializedRef = useRef(false);
   const navigate = useNavigate();
 
   const normalizeChannelQuery = (value: string | null) => {
@@ -251,6 +556,41 @@ export default function Channels() {
     if (normalized === 'napcat') return 'qq';
     return CHANNEL_DEFS.some(channel => channel.id === normalized) ? normalized : '';
   };
+
+  const syncFeishuUiState = useCallback((config: any) => {
+    const feishuCfg = isPlainObject(config?.channels?.feishu) ? config.channels.feishu : {};
+    const hasAccounts = hasFeishuAdvancedAccounts(feishuCfg);
+    const defaultAccount = pickFeishuDefaultAccount(feishuCfg);
+    const accountIDs = listFeishuAccountIDs(feishuCfg);
+    const shouldShowMultiAccountEditor = accountIDs.length > 1 && countEnabledFeishuAccounts(feishuCfg) > 1;
+    setFeishuAdvancedAccounts(prev => {
+      if (!feishuAccountModeInitializedRef.current) {
+        feishuAccountModeInitializedRef.current = true;
+        return shouldShowMultiAccountEditor;
+      }
+      if (!hasAccounts) return false;
+      return prev;
+    });
+    setFeishuActiveAccountId(accountIDs.includes(defaultAccount) ? defaultAccount : (defaultAccount || accountIDs[0] || 'default'));
+    setFeishuNewAccountId('');
+  }, []);
+
+  const updateChannelDraft = useCallback((channelId: string, mutate: (draft: any) => void) => {
+    setChannelDrafts((prev: Record<string, any>) => {
+      const next = { ...prev };
+      const base = isPlainObject(prev[channelId])
+        ? prev[channelId]
+        : (isPlainObject(ocConfig?.channels?.[channelId]) ? ocConfig.channels[channelId] : {});
+      const current = deepClone(base);
+      mutate(current);
+      next[channelId] = current;
+      return next;
+    });
+  }, [ocConfig]);
+
+  const updateFeishuDraft = useCallback((mutate: (draft: any) => void) => {
+    updateChannelDraft('feishu', mutate);
+  }, [updateChannelDraft]);
 
   const loadNapcatStatus = () => {
     api.napcatStatus().then(r => { if (r.ok) setNapcatStatus(r.status); }).catch(() => {});
@@ -285,6 +625,27 @@ export default function Channels() {
     finally { setInstallingSw(null); setTimeout(() => { setMsg(''); loadSoftware(); }, 5000); }
   };
 
+  const handleInstallChannelPlugin = async (pluginId: string) => {
+    setInstallingChannelPlugin(pluginId);
+    try {
+      const r = await api.installPlugin(pluginId);
+      if (r.ok) {
+        setMsg(r.message || `✅ ${pluginId} 安装任务已创建，请在消息中心查看进度`);
+        setTimeout(() => {
+          setMsg('');
+          loadInstalledPlugins();
+          reload();
+        }, 5000);
+      } else {
+        setMsg(`❌ ${r.error || '安装失败'}`);
+      }
+    } catch {
+      setMsg('❌ 安装请求失败');
+    } finally {
+      setInstallingChannelPlugin(null);
+    }
+  };
+
   const isContainerInstalled = (id: string) => {
     const sw = softwareList.find(s => s.id === id);
     return sw?.installed || false;
@@ -293,6 +654,20 @@ export default function Channels() {
   const loadInstalledPlugins = () => {
     api.getInstalledPlugins().then((r: any) => { if (r.ok) setInstalledPlugins(r.plugins || []); }).catch(() => {});
   };
+
+  const loadFeishuDmDiagnosis = useCallback(async () => {
+    setLoadingFeishuDmDiagnosis(true);
+    try {
+      const r = await api.getFeishuDMDiagnosis();
+      if (!r.ok) return;
+      const diagnosis = r.diagnosis as FeishuDMDiagnosis;
+      setFeishuDmDiagnosis(diagnosis);
+    } catch {
+      // noop
+    } finally {
+      setLoadingFeishuDmDiagnosis(false);
+    }
+  }, []);
 
   const isPluginInstalled = (channelId: string) => {
     // 飞书特殊处理：任一版本已安装即视为已安装
@@ -306,7 +681,7 @@ export default function Channels() {
   const validateChannelBeforeEnable = (channelId: string) => {
     const requiredFields = CHANNEL_REQUIRED_FIELDS[channelId] || [];
     if (!requiredFields.length) return '';
-    const cfg = ocConfig?.channels?.[channelId] || {};
+    const cfg = getEffectiveChannelConfig(channelId);
     const missingLabels = requiredFields
       .filter(key => {
         const value = key.split('.').reduce((obj: any, part: string) => obj?.[part], cfg);
@@ -325,11 +700,36 @@ export default function Channels() {
 
   const reload = () => {
     api.getStatus().then(r => { if (r.ok) setStatus(r); });
-    api.getOpenClawConfig().then(r => { if (r.ok) setOcConfig(r.config || {}); });
+    api.getOpenClawConfig().then(r => {
+      if (!r.ok) return;
+      const nextConfig = r.config || {};
+      setOcConfig(nextConfig);
+      setChannelDrafts({});
+      setChannelFieldTextDrafts({});
+      syncFeishuUiState(nextConfig);
+    });
+    loadFeishuDmDiagnosis();
     api.getRequests().then(r => { if (r.ok) setRequests(r.requests || []); });
   };
 
   useEffect(() => { reload(); loadSoftware(); loadNapcatStatus(); loadInstalledPlugins(); }, []);
+  // 自动选择第一个已启用的渠道（而非硬编码 QQ）
+  useEffect(() => {
+    if (selectedChannel) return; // 用户已手动选择
+    const firstEnabled = CHANNEL_DEFS.find(ch => {
+      const chConf = ocConfig?.channels?.[ch.id] || {};
+      const pluginConf = ocConfig?.plugins?.entries?.[ch.id] || {};
+      if (ch.id === 'feishu') {
+        return chConf.enabled || pluginConf.enabled || ocConfig?.plugins?.entries?.['feishu-openclaw-plugin']?.enabled;
+      }
+      return chConf.enabled || pluginConf.enabled;
+    });
+    if (firstEnabled) setSelectedChannel(firstEnabled.id);
+    else setSelectedChannel('feishu');
+  }, [ocConfig, selectedChannel]);
+  useEffect(() => {
+    if (selectedChannel === 'feishu') syncFeishuUiState(ocConfig);
+  }, [selectedChannel, syncFeishuUiState]);
   useEffect(() => {
     const queryChannel = normalizeChannelQuery(searchParams.get('channel'));
     if (!queryChannel) return;
@@ -357,10 +757,165 @@ export default function Channels() {
 
   const ocChannels = ocConfig?.channels || {};
   const ocPlugins = ocConfig?.plugins?.entries || {};
+  const getEffectiveChannelConfig = (channelId: string) => {
+    if (isPlainObject(channelDrafts[channelId])) return channelDrafts[channelId];
+    if (isPlainObject(ocChannels[channelId])) return ocChannels[channelId];
+    return {};
+  };
+  const currentFeishuConfig = getEffectiveChannelConfig('feishu');
+  const currentFeishuVariant = getActiveFeishuVariant(ocConfig);
+  const currentFeishuAccounts = listFeishuAccountIDs(currentFeishuConfig);
+  const currentFeishuDefaultAccount = pickFeishuDefaultAccount(currentFeishuConfig);
+  const currentFeishuEditingAccountId = currentFeishuAccounts.includes(feishuActiveAccountId)
+    ? feishuActiveAccountId
+    : (currentFeishuDefaultAccount || currentFeishuAccounts[0] || 'default');
+  const currentFeishuSimpleCredentials = resolveFeishuSimpleCredentials(currentFeishuConfig);
+  const currentFeishuAccountConfig = getFeishuAccountEntry(currentFeishuConfig, currentFeishuEditingAccountId);
+  const currentFeishuHasStoredAccounts = hasFeishuAdvancedAccounts(currentFeishuConfig);
+  const currentFeishuRunnableAccounts = listFeishuRunnableAccountIDs(currentFeishuConfig);
+  const currentFeishuEnabledCount = countEnabledFeishuAccounts(currentFeishuConfig);
+  const currentFeishuVariantHint = currentFeishuVariant === 'official'
+    ? '官方版仍在快速迭代，面板目前优先暴露确认过的共享字段。'
+    : currentFeishuVariant === 'clawteam'
+      ? 'ClawTeam 版字段相对明确；这里仍统一写入 channels.feishu 共享配置。'
+      : '未检测到活动变体时，也会先写入共享的 channels.feishu 配置。';
+  const currentFeishuGroupPolicy = String(currentFeishuConfig.groupPolicy || '').trim();
+  const currentFeishuGroupAllowFrom = formatCommaList(currentFeishuConfig.groupAllowFrom);
+  const hasFeishuGroupAllowlistConflict = currentFeishuGroupPolicy !== 'allowlist' && !!currentFeishuGroupAllowFrom;
+  const currentConfiguredFeishuDmScope = String(feishuDmDiagnosis?.configuredDmScope || '').trim();
+  const currentEffectiveFeishuDmScope = String(feishuDmDiagnosis?.effectiveDmScope || 'main').trim() || 'main';
+
+  const handleToggleFeishuAdvancedAccounts = (enabled: boolean) => {
+    setFeishuAdvancedAccounts(enabled);
+    updateFeishuDraft(draft => {
+      const seededAccount = pickFeishuDefaultAccount(draft) || 'default';
+      const entry = ensureFeishuAccountEntry(draft, seededAccount);
+      if (draft.appId && !entry.appId) entry.appId = draft.appId;
+      if (draft.appSecret && !entry.appSecret) entry.appSecret = draft.appSecret;
+      draft.defaultAccount = seededAccount;
+      if (enabled) applyFeishuMultiAccountMode(draft);
+      else applyFeishuDefaultOnlyMode(draft);
+    });
+    setFeishuActiveAccountId(currentFeishuDefaultAccount || 'default');
+  };
+
+  const handleFeishuSimpleFieldChange = (key: 'appId' | 'appSecret' | 'botName', value: string) => {
+    updateFeishuDraft(draft => {
+      const defaultAccount = pickFeishuDefaultAccount(draft) || 'default';
+      draft.defaultAccount = defaultAccount;
+      const entry = ensureFeishuAccountEntry(draft, defaultAccount);
+      if (value) entry[key] = value;
+      else delete entry[key];
+      if (key === 'appId' || key === 'appSecret') {
+        if (value) draft[key] = value;
+        else delete draft[key];
+      }
+      if (feishuAdvancedAccounts) applyFeishuMultiAccountMode(draft);
+      else applyFeishuDefaultOnlyMode(draft);
+    });
+  };
+
+  const handleFeishuDefaultAccountChange = (accountId: string) => {
+    if (!hasFeishuRunnableCredentials(getFeishuAccountEntry(currentFeishuConfig, accountId)) && currentFeishuRunnableAccounts.some(id => id !== accountId)) {
+      setMsg('请先为该账号填写完整 App ID / App Secret，再设为默认账号。');
+      setTimeout(() => setMsg(''), 4000);
+      return;
+    }
+    updateFeishuDraft(draft => {
+      if (accountId) draft.defaultAccount = accountId;
+      else delete draft.defaultAccount;
+      ensureFeishuAccountEntry(draft, accountId);
+      if (feishuAdvancedAccounts) applyFeishuMultiAccountMode(draft);
+      else applyFeishuDefaultOnlyMode(draft);
+    });
+    setFeishuActiveAccountId(accountId);
+  };
+
+  const handleFeishuAccountFieldChange = (accountId: string, key: 'appId' | 'appSecret' | 'botName', value: string) => {
+    updateFeishuDraft(draft => {
+      const entry = ensureFeishuAccountEntry(draft, accountId);
+      if (value) entry[key] = value;
+      else delete entry[key];
+      if (feishuAdvancedAccounts) applyFeishuMultiAccountMode(draft);
+      else applyFeishuDefaultOnlyMode(draft);
+    });
+  };
+
+  const handleFeishuAccountEnabledChange = (accountId: string, enabled: boolean) => {
+    if (accountId === currentFeishuDefaultAccount && !enabled) {
+      setMsg('默认账号必须保持启用状态。');
+      setTimeout(() => setMsg(''), 3000);
+      return;
+    }
+    updateFeishuDraft(draft => {
+      const entry = ensureFeishuAccountEntry(draft, accountId);
+      entry.enabled = enabled;
+      applyFeishuMultiAccountMode(draft);
+    });
+  };
+
+  const handleAddFeishuAccount = () => {
+    const nextID = feishuNewAccountId.trim();
+    if (!nextID) {
+      setMsg('请先输入 Account ID');
+      setTimeout(() => setMsg(''), 3000);
+      return;
+    }
+    if (!/^[A-Za-z0-9._-]+$/.test(nextID)) {
+      setMsg('Account ID 仅支持字母、数字、点、下划线和中划线');
+      setTimeout(() => setMsg(''), 4000);
+      return;
+    }
+    if (currentFeishuAccounts.includes(nextID)) {
+      setMsg(`Account ID 已存在：${nextID}`);
+      setTimeout(() => setMsg(''), 3000);
+      return;
+    }
+    updateFeishuDraft(draft => {
+      const hasDefault = !!String(draft.defaultAccount || '').trim();
+      const entry = ensureFeishuAccountEntry(draft, nextID);
+      if (!hasDefault) {
+        draft.defaultAccount = nextID;
+        entry.enabled = true;
+      } else if (typeof entry.enabled !== 'boolean') {
+        entry.enabled = false;
+      }
+      applyFeishuMultiAccountMode(draft);
+    });
+    setFeishuAdvancedAccounts(true);
+    setFeishuActiveAccountId(nextID);
+    setFeishuNewAccountId('');
+  };
+
+  const handleRemoveFeishuAccount = (accountId: string) => {
+    if (currentFeishuAccounts.length <= 1) {
+      setMsg('至少保留一个账号；如果只需要单机器人，请切回单账号模式。');
+      setTimeout(() => setMsg(''), 4000);
+      return;
+    }
+    const remaining = currentFeishuAccounts.filter(id => id !== accountId);
+    updateFeishuDraft(draft => {
+      if (!isPlainObject(draft.accounts)) return;
+      delete draft.accounts[accountId];
+      let nextDefault = String(draft.defaultAccount || '').trim();
+      if (!nextDefault || nextDefault === accountId || !isPlainObject(draft.accounts?.[nextDefault])) {
+        const rest = listFeishuAccountIDs(draft);
+        nextDefault = rest.find(id => isFeishuAccountEnabled(draft, id)) || rest[0] || '';
+      }
+      if (nextDefault) draft.defaultAccount = nextDefault;
+      else delete draft.defaultAccount;
+      if (feishuAdvancedAccounts) applyFeishuMultiAccountMode(draft);
+      else applyFeishuDefaultOnlyMode(draft);
+    });
+    if (feishuActiveAccountId === accountId) {
+      const nextPreferred = remaining.find(id => isFeishuAccountEnabled(currentFeishuConfig, id)) || remaining[0] || 'default';
+      setFeishuActiveAccountId(nextPreferred);
+    }
+  };
 
   // Get the merged config for the current channel (supports nested keys like notifications.antiRecall)
   const getFieldValue = (channelId: string, key: string) => {
-    const chConf = ocChannels[channelId] || {};
+    const chConf = getEffectiveChannelConfig(channelId);
     if (channelId === 'qq') {
       if (key === 'rateLimit.wakeProbability') {
         const nested = chConf?.rateLimit?.wakeProbability;
@@ -379,7 +934,48 @@ export default function Channels() {
         if (typeof legacy === 'string') return legacy;
       }
     }
+    if (channelId === 'feishu' && key === 'groupAllowFrom') {
+      return formatCommaList(chConf?.groupAllowFrom);
+    }
     return key.split('.').reduce((o: any, k: string) => o?.[k], chConf);
+  };
+
+  const handleFieldDraftChange = (channelId: string, field: ChannelConfigField, rawValue: string) => {
+    if (field.type === 'textarea') {
+      const fieldDraftKey = `${channelId}:${field.key}`;
+      setChannelFieldTextDrafts(prev => {
+        const next = { ...prev };
+        if (rawValue) next[fieldDraftKey] = rawValue;
+        else delete next[fieldDraftKey];
+        return next;
+      });
+    }
+    updateChannelDraft(channelId, draft => {
+      const trimmed = rawValue.trim();
+      if (!trimmed) {
+        deleteNestedValue(draft, field.key);
+        return;
+      }
+
+      if (field.type === 'number') {
+        const parsed = Number(trimmed);
+        if (!Number.isFinite(parsed)) return;
+        setNestedValue(draft, field.key, parsed);
+        return;
+      }
+
+      if (channelId === 'qq' && field.key === 'rateLimit.wakeTrigger.keywords') {
+        setNestedValue(draft, field.key, parseDelimitedList(rawValue));
+        return;
+      }
+
+      if (channelId === 'feishu' && field.key === 'groupAllowFrom') {
+        setNestedValue(draft, field.key, parseDelimitedList(rawValue));
+        return;
+      }
+
+      setNestedValue(draft, field.key, rawValue);
+    });
   };
 
   const isChannelEnabled = (channelId: string) => {
@@ -427,41 +1023,19 @@ export default function Channels() {
     if (!currentDef) return;
     setSaving(true); setMsg('');
     try {
-      // Collect values from form inputs
-      const formEl = document.getElementById('channel-config-form') as HTMLFormElement;
-      if (!formEl) return;
-      const formData = new FormData(formEl);
-      const chData: any = JSON.parse(JSON.stringify(ocChannels[currentDef.id] || {}));
-      for (const f of currentDef.configFields) {
-        if (f.type === 'toggle') continue; // toggles handled separately via handleToggleField
-        const val = formData.get(f.key);
-        if (val !== null && val !== '') {
-          let parsed: any = f.type === 'number' ? Number(val) : val;
-          if (currentDef.id === 'qq' && f.key === 'rateLimit.wakeTrigger.keywords') {
-            parsed = String(val)
-              .split(',')
-              .map(v => v.trim())
-              .filter(Boolean);
-          }
-          // Support nested keys like welcome.template
-          const keys = f.key.split('.');
-          if (keys.length === 1) {
-            chData[f.key] = parsed;
-          } else {
-            let cur = chData;
-            for (let i = 0; i < keys.length - 1; i++) { if (!cur[keys[i]]) cur[keys[i]] = {}; cur = cur[keys[i]]; }
-            cur[keys[keys.length - 1]] = parsed;
-          }
-        }
+      const chData: any = deepClone(getEffectiveChannelConfig(currentDef.id));
+      const enabledState = isChannelEnabled(currentDef.id);
+      if (currentDef.id === 'feishu' && String(chData.groupPolicy || '').trim() !== 'allowlist') {
+        delete chData.groupAllowFrom;
       }
       const r = await api.updateChannel(currentDef.id, chData);
       if (!r.ok) throw new Error(r.error || t.channels.saveFailed);
       // 飞书特殊处理：保存时操作当前活跃变体的 plugin entry
       if (currentDef.id === 'feishu') {
         const entryId = getFeishuPluginEntryId(ocConfig);
-        await api.updatePlugin(entryId, { enabled: chData.enabled || false });
+        await api.updatePlugin(entryId, { enabled: enabledState });
       } else if (currentDef.type === 'plugin') {
-        await api.updatePlugin(currentDef.id, { enabled: chData.enabled || false });
+        await api.updatePlugin(currentDef.id, { enabled: enabledState });
       }
       setMsg(r.message || t.channels.saveSuccess);
       reload();
@@ -470,24 +1044,10 @@ export default function Channels() {
     finally { setSaving(false); }
   };
 
-  const handleToggleField = async (channelId: string, key: string) => {
-    const chConf = JSON.parse(JSON.stringify(ocChannels[channelId] || {}));
-    const keys = key.split('.');
-    if (keys.length === 1) {
-      chConf[key] = !chConf[key];
-    } else {
-      let cur = chConf;
-      for (let i = 0; i < keys.length - 1; i++) { if (!cur[keys[i]]) cur[keys[i]] = {}; cur = cur[keys[i]]; }
-      cur[keys[keys.length - 1]] = !cur[keys[keys.length - 1]];
-    }
-    try {
-      const r = await api.updateChannel(channelId, chConf);
-      if (channelId === 'qq' && r?.message) {
-        setMsg(r.message);
-        setTimeout(() => setMsg(''), 5000);
-      }
-      reload();
-    } catch {}
+  const handleToggleField = (channelId: string, key: string) => {
+    updateChannelDraft(channelId, draft => {
+      setNestedValue(draft, key, !getNestedValue(draft, key));
+    });
   };
 
   // 飞书版本切换
@@ -609,6 +1169,27 @@ export default function Channels() {
     } catch (err) { setMsg('重启失败: ' + String(err)); setRestarting(false); }
   };
 
+  const handleDeleteQQChannel = async () => {
+    if (!confirm('确定要一键删除 QQ 通道吗？这会卸载 NapCat、卸载 qq 插件，并清空 openclaw.json 中所有 QQ 相关配置与登录数据。')) return;
+    try {
+      const r = await api.deleteQQChannel();
+      if (r.ok) {
+        setMsg(r.message || 'QQ 通道删除任务已创建，请在消息中心查看进度');
+        setTimeout(() => {
+          reload();
+          loadSoftware();
+          loadInstalledPlugins();
+          loadNapcatStatus();
+          setMsg('');
+        }, 5000);
+      } else {
+        setMsg(r.error || '删除 QQ 通道失败');
+      }
+    } catch (err) {
+      setMsg('删除 QQ 通道失败: ' + String(err));
+    }
+  };
+
   const handleDiagnose = async (repair: boolean) => {
     setDiagnosing(true);
     setDiagnoseResult(null);
@@ -672,6 +1253,150 @@ export default function Channels() {
     const order = { enabled: 0, configured: 1, unconfigured: 2 };
     return order[getChannelStatus(a, ocConfig)] - order[getChannelStatus(b, ocConfig)];
   });
+
+  const currentFeishuAllowlistEntries = parseDelimitedList(currentFeishuGroupAllowFrom);
+
+  const renderConfigField = (channelId: string, field: ChannelConfigField) => {
+    if (channelId === 'feishu' && field.key === 'groupAllowFrom' && currentFeishuGroupPolicy !== 'allowlist' && currentFeishuAllowlistEntries.length === 0) {
+      return null;
+    }
+
+    const rawCurrentVal = getFieldValue(channelId, field.key);
+    const currentVal = channelId === 'feishu' && field.key === 'requireMention'
+      ? (rawCurrentVal === true ? 'true' : rawCurrentVal === false ? 'false' : (rawCurrentVal ?? ''))
+      : rawCurrentVal;
+    const isFullWidth =
+      field.type === 'textarea'
+      || field.key === 'webhookUrl'
+      || field.key === 'token'
+      || field.key === 'accessToken'
+      || field.key === 'appSecret';
+    const isCompactToggle = channelId === 'feishu' && field.type === 'toggle';
+    const hasExplicitValue = currentVal !== undefined && currentVal !== null && currentVal !== '';
+    const defaultHint = !hasExplicitValue && field.defaultValue !== undefined
+      ? formatChannelFieldDefaultValue(field.defaultValue)
+      : '';
+    const groupAllowPreview = channelId === 'feishu' && field.key === 'groupAllowFrom'
+      ? parseDelimitedList(String(currentVal || ''))
+      : [];
+    const textDraftKey = `${channelId}:${field.key}`;
+    const textareaValue = field.type === 'textarea'
+      ? (channelFieldTextDrafts[textDraftKey] ?? String(currentVal ?? ''))
+      : '';
+
+    return (
+      <div key={field.key} className={isFullWidth ? 'md:col-span-2' : ''}>
+        {field.type !== 'toggle' && (
+          <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">
+            {field.label}
+          </label>
+        )}
+
+        {field.type === 'toggle' ? (
+          <div
+            className={`rounded-lg border transition-colors ${
+              isCompactToggle
+                ? 'flex items-start justify-between gap-4 px-4 py-3 border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 h-full'
+                : 'flex items-center gap-3 p-3 border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-900/30'
+            }`}
+          >
+            {isCompactToggle && (
+              <div className="min-w-0 flex-1">
+                <div className="text-sm font-semibold text-gray-900 dark:text-white">{field.label}</div>
+                {field.help && (
+                  <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">{field.help}</p>
+                )}
+              </div>
+            )}
+            <button
+              type="button"
+              onClick={() => handleToggleField(channelId, field.key)}
+              className={`relative shrink-0 w-9 h-5 rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-violet-500 ${currentVal ? 'bg-violet-600' : 'bg-gray-300 dark:bg-gray-600'}`}
+            >
+              <span className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${currentVal ? 'translate-x-4' : ''}`} />
+            </button>
+            <span className={`text-xs ${currentVal ? 'text-violet-600 dark:text-violet-400 font-medium' : 'text-gray-500'}`}>
+              {currentVal ? t.channels.opened : t.channels.closed}
+            </span>
+          </div>
+        ) : field.type === 'select' ? (
+          <div className="relative">
+            <select
+              name={field.key}
+              value={currentVal ?? ''}
+              onChange={e => handleFieldDraftChange(channelId, field, e.target.value)}
+              className={`w-full px-3.5 py-2 text-sm border rounded-lg bg-white dark:bg-gray-900 transition-all focus:ring-2 focus:ring-violet-100 dark:focus:ring-violet-900/30 focus:border-violet-500 outline-none
+                ${hasExplicitValue
+                  ? 'border-gray-300 dark:border-gray-700 text-gray-900 dark:text-gray-100'
+                  : 'border-gray-200 dark:border-gray-800 text-gray-400'}`}
+            >
+              <option value="">{defaultHint ? `未配置（默认 ${defaultHint}）` : '未配置'}</option>
+              {field.options?.map(opt => (
+                <option key={opt} value={opt}>{opt}</option>
+              ))}
+            </select>
+          </div>
+        ) : field.type === 'textarea' ? (
+          <textarea
+            name={field.key}
+            rows={field.rows || 3}
+            value={textareaValue}
+            onChange={e => handleFieldDraftChange(channelId, field, e.target.value)}
+            placeholder={field.placeholder || '未配置'}
+            className={`w-full px-3.5 py-2 text-sm border rounded-lg bg-white dark:bg-gray-900 transition-all focus:ring-2 focus:ring-violet-100 dark:focus:ring-violet-900/30 focus:border-violet-500 outline-none resize-y
+              ${hasExplicitValue
+                ? 'border-gray-300 dark:border-gray-700 text-gray-900 dark:text-gray-100'
+                : 'border-gray-200 dark:border-gray-800 text-gray-400'}`}
+          />
+        ) : (
+          <div className="relative">
+            <input
+              name={field.key}
+              type={field.type === 'password' ? 'password' : field.type === 'number' ? 'number' : 'text'}
+              value={currentVal ?? ''}
+              onChange={e => handleFieldDraftChange(channelId, field, e.target.value)}
+              placeholder={field.placeholder || '未配置'}
+              className={`w-full px-3.5 py-2 text-sm border rounded-lg bg-white dark:bg-gray-900 transition-all focus:ring-2 focus:ring-violet-100 dark:focus:ring-violet-900/30 focus:border-violet-500 outline-none
+                ${hasExplicitValue
+                  ? 'border-gray-300 dark:border-gray-700 text-gray-900 dark:text-gray-100'
+                  : 'border-gray-200 dark:border-gray-800 text-gray-400'}`}
+            />
+            {hasExplicitValue && (
+              <div className="absolute right-3 top-1/2 -translate-y-1/2 text-emerald-500">
+                <Check size={14} strokeWidth={3} />
+              </div>
+            )}
+          </div>
+        )}
+
+        {field.type !== 'toggle' && field.help && (
+          <p className="mt-1.5 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">{field.help}</p>
+        )}
+
+        {defaultHint && (
+          <p className="mt-1 text-[11px] text-gray-400">
+            未显式设置时默认：<span className="font-mono">{defaultHint}</span>
+          </p>
+        )}
+        {channelId === 'feishu' && field.key === 'groupAllowFrom' && (
+          <div className="mt-2 space-y-2">
+            <p className="text-[11px] text-gray-500">
+              当前将保存为数组 {groupAllowPreview.length > 0 ? `（${groupAllowPreview.length} 个群 ID）` : '（当前为空）'}。
+            </p>
+            {groupAllowPreview.length > 0 && (
+              <div className="flex flex-wrap gap-2">
+                {groupAllowPreview.map(groupId => (
+                  <span key={groupId} className="px-2 py-1 rounded-full bg-violet-50 dark:bg-violet-900/20 text-[11px] text-violet-700 dark:text-violet-300 border border-violet-100 dark:border-violet-800/40 font-mono">
+                    {groupId}
+                  </span>
+                ))}
+              </div>
+            )}
+          </div>
+        )}
+      </div>
+    );
+  };
 
   return (
     <div className={`space-y-4 ${modern ? 'page-modern' : ''}`}>
@@ -830,13 +1555,23 @@ export default function Channels() {
               <div>
                 <h3 className="text-lg font-bold text-gray-900 dark:text-white">{currentDef.label} 插件未安装</h3>
                 <p className="text-sm text-gray-500 mt-1">
-                  需要先安装 {currentDef.label} 插件才能配置此通道。请前往「插件中心」安装。
+                  需要先安装 {currentDef.label} 插件才能配置此通道。这里会直接调用官方插件安装命令，无需跳转插件中心。
                 </p>
               </div>
-              <button onClick={() => navigate('/plugins')} className={`${modern ? 'page-modern-accent px-6 py-3 text-sm' : 'inline-flex items-center gap-2 px-6 py-3 text-sm font-medium rounded-xl bg-violet-600 text-white hover:bg-violet-700 transition-all shadow-lg shadow-violet-200 dark:shadow-none hover:shadow-xl'}`}>
-                <Download size={16} />
-                前往插件中心安装
-              </button>
+              <div className="flex items-center justify-center gap-3 flex-wrap">
+                <button
+                  onClick={() => handleInstallChannelPlugin(currentDef.id)}
+                  disabled={installingChannelPlugin !== null}
+                  className={`${modern ? 'page-modern-accent px-6 py-3 text-sm' : 'inline-flex items-center gap-2 px-6 py-3 text-sm font-medium rounded-xl bg-violet-600 text-white hover:bg-violet-700 disabled:opacity-50 transition-all shadow-lg shadow-violet-200 dark:shadow-none hover:shadow-xl'}`}
+                >
+                  {installingChannelPlugin === currentDef.id ? <Loader2 size={16} className="animate-spin" /> : <Download size={16} />}
+                  {installingChannelPlugin === currentDef.id ? '安装中...' : `一键安装 ${currentDef.label}`}
+                </button>
+                <button onClick={() => navigate('/plugins')} className={`${modern ? 'page-modern-action px-6 py-3 text-sm' : 'inline-flex items-center gap-2 px-6 py-3 text-sm font-medium rounded-xl bg-gray-100 dark:bg-gray-700 text-gray-800 dark:text-gray-100 hover:bg-gray-200 dark:hover:bg-gray-600 transition-all'}`}>
+                  <Package size={16} />
+                  查看插件中心
+                </button>
+              </div>
             </div>
           )}
 
@@ -845,7 +1580,7 @@ export default function Channels() {
             (currentDef.type === 'plugin' && currentDef.id !== 'qq' && !isPluginInstalled(currentDef.id))
           ) && (
             <div className="bg-white dark:bg-gray-800 rounded-xl shadow-sm border border-gray-100 dark:border-gray-700/50 p-6 space-y-6">
-              <div className="flex items-center justify-between pb-4 border-b border-gray-100 dark:border-gray-800">
+              <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between pb-4 border-b border-gray-100 dark:border-gray-800">
                 <div className="flex items-center gap-4">
                   <div className={`p-2.5 rounded-xl ${isChannelEnabled(currentDef.id) ? 'bg-emerald-100 dark:bg-emerald-900/30 text-emerald-600' : 'bg-gray-100 dark:bg-gray-800 text-gray-500'}`}>
                     <Power size={20} />
@@ -862,7 +1597,7 @@ export default function Channels() {
                     <p className="text-xs text-gray-500 mt-1">{currentDef.description}</p>
                   </div>
                 </div>
-                <div className="flex items-center gap-3">
+                <div className="flex flex-wrap items-center gap-3 xl:justify-end">
                   {/* Enable/Disable toggle switch */}
                   <div className="flex items-center gap-2 bg-gray-50 dark:bg-gray-900/50 px-3 py-1.5 rounded-lg border border-gray-100 dark:border-gray-800">
                     <span className={`text-[11px] font-medium ${isChannelEnabled(currentDef.id) ? 'text-gray-900 dark:text-gray-100' : 'text-gray-400'}`}>
@@ -899,6 +1634,9 @@ export default function Channels() {
                           <button onClick={handleRestartNapcat} disabled={restarting} className={`${modern ? 'page-modern-warn px-3 py-1.5 text-xs' : 'flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-orange-50 dark:bg-orange-900/30 text-orange-600 dark:text-orange-400 hover:bg-orange-100 dark:hover:bg-orange-900/50 disabled:opacity-50 transition-colors'}`}>
                             {restarting ? <Loader2 size={14} className="animate-spin" /> : <RefreshCw size={14} />}
                             {restarting ? '重启中...' : '重启NapCat'}
+                          </button>
+                          <button onClick={handleDeleteQQChannel} className={`${modern ? 'page-modern-danger px-3 py-1.5 text-xs' : 'flex items-center gap-1.5 px-3 py-1.5 text-xs font-medium rounded-lg bg-red-50 dark:bg-red-900/30 text-red-600 dark:text-red-400 hover:bg-red-100 dark:hover:bg-red-900/50 transition-colors'}`}>
+                            <Trash2 size={14} />删除QQ通道
                           </button>
                         </>
                       )}
@@ -1053,7 +1791,7 @@ export default function Channels() {
               {/* 飞书双版本选择器 */}
               {currentDef.id === 'feishu' && (
                 <div className="rounded-xl border border-violet-200 dark:border-violet-800 bg-violet-50/50 dark:bg-violet-900/10 p-4 space-y-3">
-                  <div className="text-sm font-semibold text-gray-900 dark:text-white">当前飞书实现</div>
+                  <div className="text-sm font-semibold text-gray-900 dark:text-white">当前飞书通道版本</div>
                   <div className="flex flex-col sm:flex-row gap-3">
                     <label className={`flex-1 flex items-start gap-3 p-3 rounded-lg border-2 cursor-pointer transition-all ${
                       getActiveFeishuVariant(ocConfig) === 'official'
@@ -1066,7 +1804,17 @@ export default function Channels() {
                         className="mt-0.5 accent-violet-600" />
                       <div>
                         <div className="text-sm font-medium text-gray-900 dark:text-white">飞书官方版</div>
-                        <div className="text-[11px] text-gray-500 mt-0.5">支持用户身份授权、文档/日历/任务操作、流式卡片、话题独立上下文</div>
+                        <div className="text-[11px] text-gray-500 mt-0.5">
+                          支持用户身份授权、文档/日历/任务操作、流式卡片、话题独立上下文，需要先
+                          <a
+                            href="https://bytedance.larkoffice.com/docx/MFK7dDFLFoVlOGxWCv5cTXKmnMh"
+                            target="_blank"
+                            rel="noreferrer"
+                            className="text-violet-700 underline decoration-violet-400 underline-offset-2 hover:text-violet-800 dark:text-violet-300 dark:hover:text-violet-200"
+                          >
+                            手动安装飞书官方插件
+                          </a>
+                        </div>
                       </div>
                     </label>
                     <label className={`flex-1 flex items-start gap-3 p-3 rounded-lg border-2 cursor-pointer transition-all ${
@@ -1090,53 +1838,438 @@ export default function Channels() {
                 </div>
               )}
 
-              <form id="channel-config-form" className="grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-5" onSubmit={e => { e.preventDefault(); handleSave(); }}>
-                {currentDef.configFields.map(field => {
-                  const currentVal = getFieldValue(currentDef.id, field.key);
-                  const isFullWidth = field.type === 'toggle' || field.key === 'webhookUrl' || field.key === 'webhookPath' || field.key === 'token' || field.key === 'accessToken' || field.key === 'appSecret' || field.key === 'encodingAESKey' || field.key === 'apiBaseUrl';
-                  
-                  return (
-                    <div key={field.key} className={isFullWidth ? "md:col-span-2" : ""}>
-                      <div className="flex items-center justify-between mb-1.5">
-                        <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300">
-                          {field.label}
-                        </label>
-                        {field.help && <span className="text-[10px] text-gray-400">{field.help}</span>}
+              {currentDef.id === 'feishu' && (
+                <div className="rounded-xl border border-gray-200 dark:border-gray-700 p-4 space-y-4">
+                  <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
+                    <div className="space-y-1.5">
+                      <div className="text-sm font-semibold text-gray-900 dark:text-white">账号配置</div>
+                      <p className="text-xs text-gray-500 leading-relaxed">
+                        飞书始终使用同一套 <span className="font-mono">defaultAccount + accounts + 顶层镜像</span> 配置；
+                        这里切换的是运行方式，不是底层 schema。
+                      </p>
+                      <p className="text-xs text-gray-500 leading-relaxed">
+                        保存时会自动把默认账号同步到顶层 <span className="mx-1 font-mono">appId/appSecret</span>，
+                        并强制默认账号保持启用；切回仅默认账号时，其他账号只会被标记为 <span className="font-mono">enabled=false</span>，不会删除。
+                      </p>
+                    </div>
+                    <div className="inline-flex rounded-xl border border-gray-200 dark:border-gray-700 bg-gray-50 dark:bg-gray-900/40 p-1">
+                      <button
+                        type="button"
+                        onClick={() => handleToggleFeishuAdvancedAccounts(false)}
+                        className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors ${
+                          !feishuAdvancedAccounts
+                            ? 'bg-white dark:bg-gray-800 text-violet-700 dark:text-violet-300 shadow-sm'
+                            : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+                        }`}
+                      >
+                        仅默认账号
+                      </button>
+                      <button
+                        type="button"
+                        onClick={() => handleToggleFeishuAdvancedAccounts(true)}
+                        className={`px-3.5 py-2 text-xs font-medium rounded-lg transition-colors ${
+                          feishuAdvancedAccounts
+                            ? 'bg-white dark:bg-gray-800 text-violet-700 dark:text-violet-300 shadow-sm'
+                            : 'text-gray-500 hover:text-gray-700 dark:text-gray-400 dark:hover:text-gray-200'
+                        }`}
+                      >
+                        多账号并行
+                      </button>
+                    </div>
+                  </div>
+
+                  <div className="grid grid-cols-1 sm:grid-cols-2 xl:grid-cols-4 gap-3">
+                    <div className="rounded-lg border border-gray-100 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/30 px-3 py-2.5">
+                      <div className="text-[11px] text-gray-500">运行方式</div>
+                      <div className="mt-1 text-sm font-semibold text-gray-900 dark:text-white">
+                        {feishuAdvancedAccounts ? '多账号并行' : '仅默认账号'}
                       </div>
-                      
-                      {field.type === 'toggle' ? (
-                        <div className="flex items-center gap-3 p-3 rounded-lg border border-gray-100 dark:border-gray-800 bg-gray-50/50 dark:bg-gray-900/30">
-                          <button type="button"
-                            onClick={() => handleToggleField(currentDef.id, field.key)}
-                            className={`relative w-9 h-5 rounded-full transition-colors focus:outline-none focus:ring-2 focus:ring-offset-1 focus:ring-violet-500 ${currentVal ? 'bg-violet-600' : 'bg-gray-300 dark:bg-gray-600'}`}>
-                            <span className={`absolute top-0.5 left-0.5 w-4 h-4 rounded-full bg-white shadow-sm transition-transform ${currentVal ? 'translate-x-4' : ''}`} />
-                          </button>
-                          <span className={`text-xs ${currentVal ? 'text-violet-600 dark:text-violet-400 font-medium' : 'text-gray-500'}`}>
-                            {currentVal ? t.channels.opened : t.channels.closed}
-                          </span>
-                        </div>
-                      ) : (
-                        <div className="relative">
+                    </div>
+                    <div className="rounded-lg border border-gray-100 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/30 px-3 py-2.5">
+                      <div className="text-[11px] text-gray-500">默认账号</div>
+                      <div className="mt-1 text-sm font-semibold text-gray-900 dark:text-white">
+                        {currentFeishuDefaultAccount || '未设置'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-gray-100 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/30 px-3 py-2.5">
+                      <div className="text-[11px] text-gray-500">顶层镜像来源</div>
+                      <div className="mt-1 text-sm font-semibold text-gray-900 dark:text-white">
+                        {currentFeishuDefaultAccount || '未设置'}
+                      </div>
+                    </div>
+                    <div className="rounded-lg border border-gray-100 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/30 px-3 py-2.5">
+                      <div className="text-[11px] text-gray-500">已启用账号数</div>
+                      <div className="mt-1 text-sm font-semibold text-gray-900 dark:text-white">
+                        {currentFeishuEnabledCount} / {Math.max(currentFeishuAccounts.length, currentFeishuDefaultAccount ? 1 : 0)}
+                      </div>
+                    </div>
+                  </div>
+
+                  {!feishuAdvancedAccounts ? (
+                    <div className="rounded-xl border border-gray-100 dark:border-gray-700 p-4 space-y-4">
+                      <div>
+                        <h4 className="text-sm font-semibold text-gray-900 dark:text-white">单账号凭证</h4>
+                        <p className="text-xs text-gray-500 mt-1 leading-relaxed">
+                          {currentFeishuHasStoredAccounts
+                            ? `当前仍保留 ${currentFeishuAccounts.length} 个账号；仅默认账号视图只会编辑默认账号 ${currentFeishuDefaultAccount || 'default'}，其他账号会继续保留，但保存时会自动标记为 enabled=false。`
+                            : '维护一套共享 App ID / App Secret 即可，适合只接一个飞书机器人。'}
+                        </p>
+                        <p className="text-[11px] text-gray-500 mt-1">{currentFeishuVariantHint}</p>
+                      </div>
+                      <div className="grid grid-cols-1 md:grid-cols-3 gap-4">
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">机器人名称</label>
                           <input
-                            name={field.key}
-                            type={field.type === 'password' ? 'password' : field.type === 'number' ? 'number' : 'text'}
-                            defaultValue={currentVal ?? ''}
-                            placeholder={field.placeholder || '未配置'}
-                            className={`w-full px-3.5 py-2 text-sm border rounded-lg bg-white dark:bg-gray-900 transition-all focus:ring-2 focus:ring-violet-100 dark:focus:ring-violet-900/30 focus:border-violet-500 outline-none
-                              ${(currentVal !== undefined && currentVal !== null && currentVal !== '') 
-                                ? 'border-gray-300 dark:border-gray-700 text-gray-900 dark:text-gray-100' 
-                                : 'border-gray-200 dark:border-gray-800 text-gray-400'}`}
+                            value={String(getFeishuAccountEntry(currentFeishuConfig, currentFeishuDefaultAccount).botName || '')}
+                            onChange={e => handleFeishuSimpleFieldChange('botName', e.target.value)}
+                            placeholder="例如 主机器人"
+                            className="w-full px-3.5 py-2.5 text-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900"
                           />
-                          {(currentVal !== undefined && currentVal !== null && currentVal !== '') && (
-                            <div className="absolute right-3 top-1/2 -translate-y-1/2 text-emerald-500">
-                              <Check size={14} strokeWidth={3} />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">App ID</label>
+                          <input
+                            value={currentFeishuSimpleCredentials.appId}
+                            onChange={e => handleFeishuSimpleFieldChange('appId', e.target.value)}
+                            placeholder="cli_xxx"
+                            className="w-full px-3.5 py-2.5 text-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900"
+                          />
+                        </div>
+                        <div>
+                          <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">App Secret</label>
+                          <input
+                            type="password"
+                            value={currentFeishuSimpleCredentials.appSecret}
+                            onChange={e => handleFeishuSimpleFieldChange('appSecret', e.target.value)}
+                            placeholder="请输入 App Secret"
+                            className="w-full px-3.5 py-2.5 text-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900"
+                          />
+                        </div>
+                      </div>
+                      <p className="text-[11px] text-gray-500 leading-relaxed">
+                        如果后续需要给不同飞书机器人分配不同 Agent，再切到“多账号并行”并手动启用需要参与运行的账号。
+                      </p>
+                    </div>
+                  ) : (
+                    <div className="rounded-xl border border-gray-100 dark:border-gray-700 p-4 space-y-4">
+                      <div className="flex flex-col gap-3 lg:flex-row lg:items-end lg:justify-between">
+                        <div>
+                          <h4 className="text-sm font-semibold text-gray-900 dark:text-white">账号管理</h4>
+                          <p className="text-xs text-gray-500 mt-1 leading-relaxed">
+                            多账号并行时，每个 Account 都可以单独控制 <span className="font-mono">enabled</span>；默认账号会命中 Agent 路由里留空的 <span className="font-mono">accountId</span>。
+                          </p>
+                          <p className="text-[11px] text-gray-500 mt-1">{currentFeishuVariantHint}</p>
+                        </div>
+                        <div className="flex flex-col sm:flex-row gap-2">
+                          <input
+                            value={feishuNewAccountId}
+                            onChange={e => setFeishuNewAccountId(e.target.value)}
+                            placeholder="新 Account ID，例如 backup"
+                            className="px-3 py-2 text-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900"
+                          />
+                          <button
+                            type="button"
+                            onClick={handleAddFeishuAccount}
+                            className="px-3 py-2 text-xs font-medium rounded-lg bg-violet-600 text-white hover:bg-violet-700"
+                          >
+                            添加账号
+                          </button>
+                        </div>
+                      </div>
+
+                      <div className="grid grid-cols-1 md:grid-cols-[240px_minmax(0,1fr)] gap-4">
+                        <div className="space-y-3">
+                          <div className="rounded-lg border border-gray-100 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/30 px-3 py-3">
+                            <div className="text-xs font-semibold text-gray-900 dark:text-white">默认账号</div>
+                            <div className="mt-1 text-sm font-semibold text-violet-700 dark:text-violet-300">
+                              {currentFeishuDefaultAccount || '未设置'}
                             </div>
-                          )}
+                            <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
+                              顶层 <span className="font-mono">appId/appSecret</span> 会始终镜像这个账号；
+                              Agent 页面会读取 <span className="font-mono">defaultAccount</span> 来补全留空的 <span className="font-mono">accountId</span>。
+                            </p>
+                          </div>
+                          <div className="space-y-2">
+                            {currentFeishuAccounts.map(accountId => {
+                              const accountEntry = getFeishuAccountEntry(currentFeishuConfig, accountId);
+                              const hasCredentials = !!String(accountEntry.appId || '').trim() && !!String(accountEntry.appSecret || '').trim();
+                              const enabled = isFeishuAccountEnabled(currentFeishuConfig, accountId);
+                              return (
+                                <button
+                                  key={accountId}
+                                  type="button"
+                                  onClick={() => setFeishuActiveAccountId(accountId)}
+                                  className={`w-full flex items-center justify-between gap-3 px-3 py-2.5 rounded-lg border text-left text-sm transition-colors ${
+                                    currentFeishuEditingAccountId === accountId
+                                      ? 'border-violet-500 bg-violet-50 dark:bg-violet-900/20 text-violet-700 dark:text-violet-300'
+                                      : 'border-gray-200 dark:border-gray-700 bg-white dark:bg-gray-900 text-gray-700 dark:text-gray-200 hover:border-violet-300'
+                                  }`}
+                                >
+                                  <div className="min-w-0">
+                                    <div className="truncate font-medium">{accountId}</div>
+                                    <div className="mt-0.5 text-[11px] text-gray-500 dark:text-gray-400">
+                                      {String(accountEntry.botName || '').trim() || (hasCredentials ? '已填写凭证' : '待填写凭证')}
+                                    </div>
+                                  </div>
+                                  <div className="shrink-0 flex flex-wrap items-center justify-end gap-1">
+                                    {enabled && (
+                                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-emerald-100 dark:bg-emerald-900/40 text-emerald-600 dark:text-emerald-300">启用</span>
+                                    )}
+                                    {accountId === currentFeishuDefaultAccount && (
+                                      <span className="text-[10px] px-2 py-0.5 rounded-full bg-violet-100 dark:bg-violet-900/40 text-violet-600 dark:text-violet-300">默认</span>
+                                    )}
+                                  </div>
+                                </button>
+                              );
+                            })}
+                          </div>
+                        </div>
+
+                        <div className="rounded-lg border border-gray-100 dark:border-gray-700 p-4 space-y-4">
+                          <div className="flex flex-col gap-3 sm:flex-row sm:items-start sm:justify-between">
+                            <div>
+                              <div className="text-sm font-semibold text-gray-900 dark:text-white">当前账号：{currentFeishuEditingAccountId}</div>
+                              <p className="text-xs text-gray-500 mt-1 leading-relaxed">
+                                保存时，如果它是默认账号，会自动同步到顶层 <span className="font-mono">appId/appSecret</span>；默认账号不能被禁用。
+                              </p>
+                            </div>
+                            <div className="flex flex-wrap items-center gap-2">
+                              {currentFeishuEditingAccountId !== currentFeishuDefaultAccount && (
+                                <button
+                                  type="button"
+                                  onClick={() => handleFeishuDefaultAccountChange(currentFeishuEditingAccountId)}
+                                  disabled={!hasFeishuRunnableCredentials(currentFeishuAccountConfig) && currentFeishuRunnableAccounts.some(id => id !== currentFeishuEditingAccountId)}
+                                  className="px-3 py-2 text-xs rounded-lg border border-violet-200 text-violet-700 hover:bg-violet-50 disabled:opacity-50 disabled:cursor-not-allowed dark:border-violet-900/40 dark:text-violet-300 dark:hover:bg-violet-900/20"
+                                >
+                                  设为默认
+                                </button>
+                              )}
+                              <button
+                                type="button"
+                                onClick={() => handleRemoveFeishuAccount(currentFeishuEditingAccountId)}
+                                className="px-3 py-2 text-xs rounded-lg border border-red-200 text-red-600 hover:bg-red-50 dark:border-red-900/40 dark:text-red-300 dark:hover:bg-red-900/20"
+                              >
+                                删除当前账号
+                              </button>
+                            </div>
+                          </div>
+
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-4">
+                            <div>
+                              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">机器人名称</label>
+                              <input
+                                value={String(currentFeishuAccountConfig.botName || '')}
+                                onChange={e => handleFeishuAccountFieldChange(currentFeishuEditingAccountId, 'botName', e.target.value)}
+                                placeholder="例如 备用机器人"
+                                className="w-full px-3.5 py-2.5 text-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900"
+                              />
+                            </div>
+                            <div className="flex items-end">
+                              <label className="w-full rounded-lg border border-gray-200 dark:border-gray-700 bg-gray-50/70 dark:bg-gray-900/30 px-3.5 py-3 flex items-center justify-between gap-3">
+                                <div>
+                                  <div className="text-xs font-semibold text-gray-700 dark:text-gray-300">参与运行</div>
+                                  <div className="mt-1 text-[11px] text-gray-500 dark:text-gray-400">
+                                    {currentFeishuEditingAccountId === currentFeishuDefaultAccount ? '默认账号固定启用' : '关闭后账号仍保留，但不会参与多账号并行'}
+                                  </div>
+                                </div>
+                                <input
+                                  type="checkbox"
+                                  className="h-4 w-4 accent-violet-600"
+                                  checked={isFeishuAccountEnabled(currentFeishuConfig, currentFeishuEditingAccountId)}
+                                  disabled={currentFeishuEditingAccountId === currentFeishuDefaultAccount}
+                                  onChange={e => handleFeishuAccountEnabledChange(currentFeishuEditingAccountId, e.target.checked)}
+                                />
+                              </label>
+                            </div>
+                            <div>
+                              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">App ID</label>
+                              <input
+                                value={String(currentFeishuAccountConfig.appId || '')}
+                                onChange={e => handleFeishuAccountFieldChange(currentFeishuEditingAccountId, 'appId', e.target.value)}
+                                placeholder="cli_xxx"
+                                className="w-full px-3.5 py-2.5 text-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900"
+                              />
+                            </div>
+                            <div>
+                              <label className="block text-xs font-semibold text-gray-700 dark:text-gray-300 mb-1.5">App Secret</label>
+                              <input
+                                type="password"
+                                value={String(currentFeishuAccountConfig.appSecret || '')}
+                                onChange={e => handleFeishuAccountFieldChange(currentFeishuEditingAccountId, 'appSecret', e.target.value)}
+                                placeholder="请输入 App Secret"
+                                className="w-full px-3.5 py-2.5 text-sm border border-gray-200 dark:border-gray-700 rounded-lg bg-white dark:bg-gray-900"
+                              />
+                            </div>
+                          </div>
+
+                          <div className="rounded-lg border border-sky-100 dark:border-sky-900/40 bg-sky-50/60 dark:bg-sky-950/20 px-3 py-3 text-[11px] leading-relaxed text-sky-800 dark:text-sky-200">
+                            未填写 <span className="font-mono">accountId</span> 的 Agent 路由会命中默认账号。
+                            切回“仅默认账号”时，已有账号数据会继续保留，不会被删除，只会统一切成 <span className="font-mono">enabled=false</span>。
+                          </div>
+                        </div>
+                      </div>
+                    </div>
+                  )}
+                </div>
+              )}
+
+              {currentDef.id === 'feishu' && (
+                <div className="rounded-xl border border-sky-200 dark:border-sky-800/40 bg-sky-50/50 dark:bg-sky-950/10 p-4 space-y-4">
+                  <div className="flex flex-col gap-4 xl:flex-row xl:items-start xl:justify-between">
+                    <div className="space-y-1.5">
+                      <h4 className="text-sm font-semibold text-gray-900 dark:text-white">私聊上下文隔离诊断</h4>
+                      <p className="text-xs text-gray-600 dark:text-gray-300 leading-relaxed">
+                        飞书私聊真正使用的是顶层 <span className="font-mono">session.dmScope</span>，不是
+                        <span className="mx-1 font-mono">channels.feishu.dmScope</span>。
+                        如果这里未写入，OpenClaw 运行时等价于 <span className="font-mono">main</span>。
+                      </p>
+                    </div>
+                    <div className="grid grid-cols-1 sm:grid-cols-3 gap-2 xl:w-[540px]">
+                      <div className="rounded-lg border border-white/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/50 px-3 py-2.5">
+                        <div className="text-[11px] text-gray-500">配置文件</div>
+                        <div className="mt-1 text-sm font-semibold text-gray-900 dark:text-white">
+                          {currentConfiguredFeishuDmScope || '未设置'}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-white/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/50 px-3 py-2.5">
+                        <div className="text-[11px] text-gray-500">当前生效</div>
+                        <div className="mt-1 text-sm font-semibold text-gray-900 dark:text-white">
+                          {currentEffectiveFeishuDmScope}
+                        </div>
+                      </div>
+                      <div className="rounded-lg border border-white/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/50 px-3 py-2.5">
+                        <div className="text-[11px] text-gray-500">推荐值</div>
+                        <div className="mt-1 text-sm font-semibold text-gray-900 dark:text-white">
+                          {feishuDmDiagnosis?.recommendedDmScope || 'per-account-channel-peer'}
+                        </div>
+                      </div>
+                    </div>
+                  </div>
+
+                  <div className="rounded-xl border border-sky-100 dark:border-sky-900/40 bg-white/75 dark:bg-slate-900/40 px-4 py-3 flex flex-col gap-3 lg:flex-row lg:items-center lg:justify-between">
+                    <div className="text-[12px] leading-relaxed text-sky-900 dark:text-sky-100">
+                      <div className="font-semibold">配置入口已收敛到系统设置</div>
+                      <div className="mt-1 text-sky-800/90 dark:text-sky-100/85">
+                        <span className="font-mono">session.dmScope</span> 是全局配置。这里保留飞书账号与运行中会话的诊断视图，
+                        真正的编辑入口请前往 <span className="font-medium">系统配置 &gt; 通用配置 &gt; 私聊上下文隔离</span>。
+                      </div>
+                    </div>
+                    <button
+                      type="button"
+                      onClick={() => navigate('/config?tab=general')}
+                      className={`${modern ? 'page-modern-accent px-4 py-2 text-xs font-medium' : 'inline-flex items-center gap-2 px-4 py-2 text-xs font-medium rounded-lg bg-sky-600 text-white hover:bg-sky-700 transition-colors shadow-sm'}`}
+                    >
+                      前往系统设置
+                    </button>
+                  </div>
+
+                  {feishuDmDiagnosis?.unsupportedChannelDmScope && (
+                    <div className="rounded-lg border border-amber-200 dark:border-amber-800/40 bg-amber-50/80 dark:bg-amber-900/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                      检测到 <span className="font-mono">channels.feishu.dmScope = {feishuDmDiagnosis.unsupportedChannelDmScope}</span>。
+                      该字段不是当前 OpenClaw 的有效 schema，请改用系统设置中的 <span className="font-mono">session.dmScope</span>。
+                    </div>
+                  )}
+
+                  <div className="grid grid-cols-1 md:grid-cols-2 xl:grid-cols-3 gap-3">
+                    <div className="rounded-lg border border-white/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/50 p-3">
+                      <div className="text-xs font-semibold text-gray-900 dark:text-white">账号视角</div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
+                        已检测到账户 {feishuDmDiagnosis?.accountCount || 0} 个
+                        {feishuDmDiagnosis?.defaultAccount ? `，默认账号为 ${feishuDmDiagnosis.defaultAccount}` : ''}。
+                      </p>
+                      {!!feishuDmDiagnosis?.accountIds?.length && (
+                        <div className="mt-2 flex flex-wrap gap-2">
+                          {feishuDmDiagnosis.accountIds.map(accountId => (
+                            <span key={accountId} className="px-2 py-1 rounded-full border border-sky-100 dark:border-sky-900/40 bg-sky-50 dark:bg-sky-900/20 text-[11px] text-sky-700 dark:text-sky-300 font-mono">
+                              {accountId}
+                            </span>
+                          ))}
                         </div>
                       )}
                     </div>
-                  );
-                })}
+                    <div className="rounded-lg border border-white/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/50 p-3">
+                      <div className="text-xs font-semibold text-gray-900 dark:text-white">运行中会话</div>
+                      {loadingFeishuDmDiagnosis ? (
+                        <div className="mt-2 inline-flex items-center gap-2 text-[11px] text-gray-500">
+                          <Loader2 size={13} className="animate-spin" />
+                          正在读取当前会话索引…
+                        </div>
+                      ) : feishuDmDiagnosis?.sessionIndexExists ? (
+                        <>
+                          <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
+                            已在
+                            <span className="mx-1 font-mono">{feishuDmDiagnosis.scannedAgentIds?.join(', ') || feishuDmDiagnosis.defaultAgent}</span>
+                            的会话索引中检测到
+                            <span className="mx-1 font-mono">{feishuDmDiagnosis.feishuSessionCount || 0}</span> 个飞书会话。
+                          </p>
+                          {!!feishuDmDiagnosis?.feishuSessionKeys?.length && (
+                            <div className="mt-2 space-y-1">
+                              {feishuDmDiagnosis.feishuSessionKeys.slice(0, 3).map(sessionKey => (
+                                <div key={sessionKey} className="rounded-md bg-gray-50 dark:bg-slate-950/40 px-2.5 py-1.5 text-[11px] text-gray-600 dark:text-gray-300 font-mono break-all">
+                                  {sessionKey}
+                                </div>
+                              ))}
+                            </div>
+                          )}
+                        </>
+                      ) : (
+                        <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
+                          当前尚未读取到 <span className="font-mono">sessions.json</span>；保存后可通过新私聊或重置会话来观察分桶结果。
+                        </p>
+                      )}
+                    </div>
+                    <div className="rounded-lg border border-white/80 dark:border-slate-800 bg-white/80 dark:bg-slate-900/50 p-3">
+                      <div className="text-xs font-semibold text-gray-900 dark:text-white">落地提示</div>
+                      <p className="mt-1 text-[11px] leading-relaxed text-gray-500 dark:text-gray-400">
+                        {feishuDmDiagnosis?.hasSharedMainSessionKey
+                          ? <>当前仍存在共享主会话键 <span className="font-mono">{feishuDmDiagnosis.mainSessionKey}</span>。写入新值后，新的私聊消息会按新键创建；旧会话如需立即拆分，需重置对应会话或重启后观察。</>
+                          : <>当前未检测到共享主会话键。若已写入推荐值，新的飞书私聊应按账号 / 渠道 / 对端拆分。</>}
+                      </p>
+                    </div>
+                  </div>
+                </div>
+              )}
+
+              {currentDef.id === 'feishu' && hasFeishuGroupAllowlistConflict && (
+                <div className="rounded-lg border border-amber-200 dark:border-amber-800/40 bg-amber-50/70 dark:bg-amber-900/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300 leading-relaxed">
+                  当前 <span className="font-mono">groupPolicy</span> 为 <span className="font-mono">{currentFeishuGroupPolicy || '未配置（默认 open）'}</span>，
+                  <span className="mx-1 font-mono">groupAllowFrom</span>
+                  仅在 <span className="font-mono">allowlist</span> 模式下生效。若保持当前策略并保存，白名单会被自动清理。
+                </div>
+              )}
+
+              {currentDef.id === 'telegram' && String(getEffectiveChannelConfig('telegram')?.dmPolicy || 'pairing') === 'pairing' && (
+                <div className="rounded-lg border border-amber-200 dark:border-amber-800/40 bg-amber-50/80 dark:bg-amber-900/10 px-4 py-3 text-xs text-amber-700 dark:text-amber-300 leading-relaxed space-y-1.5">
+                  <div className="font-semibold text-amber-900 dark:text-amber-100">Telegram 当前处于配对模式</div>
+                  <div>首次私聊机器人时，OpenClaw 会返回 pairing code；当前面板还没有 Telegram 配对审批页。</div>
+                  <div>可在服务器执行 <span className="font-mono">openclaw pairing list telegram</span> 查看待审批请求，再执行 <span className="font-mono">openclaw pairing approve telegram &lt;code&gt;</span> 完成授权。</div>
+                  <div>如果你不想走配对流程，可把“私聊准入策略”改成 <span className="font-mono">open</span>。</div>
+                </div>
+              )}
+
+              <form
+                id="channel-config-form"
+                className={currentDef.id === 'feishu' ? 'space-y-4' : 'grid grid-cols-1 md:grid-cols-2 gap-x-6 gap-y-5'}
+                onSubmit={e => { e.preventDefault(); handleSave(); }}
+              >
+                {currentDef.id === 'feishu'
+                  ? (Object.entries(FEISHU_FIELD_SECTIONS) as Array<[Exclude<ChannelFieldSection, 'default'>, { title: string; description: string }]>).map(([sectionKey, sectionMeta]) => {
+                      const fields = currentDef.configFields.filter(field => field.section === sectionKey);
+                      const visibleFields = fields.filter(field => !(field.key === 'groupAllowFrom' && currentFeishuGroupPolicy !== 'allowlist' && currentFeishuAllowlistEntries.length === 0));
+                      if (visibleFields.length === 0) return null;
+                      return (
+                        <div key={sectionKey} className="rounded-xl border border-gray-100 dark:border-gray-700 p-4 space-y-4">
+                          <div>
+                            <h4 className="text-sm font-semibold text-gray-900 dark:text-white">{sectionMeta.title}</h4>
+                            <p className="text-xs text-gray-500 mt-1 leading-relaxed">{sectionMeta.description}</p>
+                          </div>
+                          <div className="grid grid-cols-1 md:grid-cols-2 gap-x-5 gap-y-4">
+                            {visibleFields.map(field => renderConfigField(currentDef.id, field))}
+                          </div>
+                        </div>
+                      );
+                    })
+                  : currentDef.configFields.map(field => renderConfigField(currentDef.id, field))}
               </form>
 
               {currentDef.configFields.length === 0 && (

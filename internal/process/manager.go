@@ -467,6 +467,19 @@ func (m *Manager) waitForExit() {
 				return
 			}
 		}
+		if wasRunning && exitCode != 0 && m.gatewayListening(true) {
+			log.Printf("[ProcessMgr] OpenClaw 进程退出后网关仍可访问，视为已由现存守护进程/外部实例接管")
+			m.mu.Lock()
+			m.status.Running = true
+			m.status.ExitCode = 0
+			m.status.PID = 0
+			m.status.Daemonized = false
+			m.status.ManagedExternally = true
+			m.cmd = nil
+			m.daemonized = false
+			m.mu.Unlock()
+			return
+		}
 		if wasRunning && exitCode != 0 {
 			log.Println("[ProcessMgr] 检测到 OpenClaw 异常退出，3秒后自动重启...")
 			time.Sleep(2 * time.Second)
@@ -840,23 +853,24 @@ func (m *Manager) ensureOpenClawConfig() {
 		changed = true
 	}
 
-	// Write QQ plugin config when QQ extension is installed.
-	//
-	// Root cause fixed here:
-	// - Previously we only injected channels.qq when NapCat was already running.
-	// - If OpenClaw started before NapCat, QQ channel config was skipped and
-	//   incoming QQ messages could not be routed to OpenClaw, resulting in
-	//   "QQ receives message but no reply" symptoms.
-	//
-	// The actual safety condition is "QQ extension installed". Whether NapCat is
-	// currently online should not block channel config injection.
 	qqExtDir := filepath.Join(ocDir, "extensions", "qq")
-	qqInstalled := false
+	qqExtInstalled := false
 	if _, err := os.Stat(qqExtDir); err == nil {
-		qqInstalled = true
+		qqExtInstalled = true
+	}
+	qqShouldManage, qqManagedByNapCat := m.shouldManageQQIntegration(cfg, qqExtDir)
+	qqInstallPath := ""
+	if pl, ok := cfg["plugins"].(map[string]interface{}); ok {
+		if ins, ok := pl["installs"].(map[string]interface{}); ok {
+			if qqIns, ok := ins["qq"].(map[string]interface{}); ok {
+				if p, ok := qqIns["installPath"].(string); ok {
+					qqInstallPath = p
+				}
+			}
+		}
 	}
 
-	if qqInstalled {
+	if qqExtInstalled && qqShouldManage {
 		// Ensure channels.qq with wsUrl
 		ch, _ := cfg["channels"].(map[string]interface{})
 		if ch == nil {
@@ -872,7 +886,7 @@ func (m *Manager) ensureOpenClawConfig() {
 			qq["wsUrl"] = "ws://127.0.0.1:3001"
 			changed = true
 		}
-		if qq["enabled"] == nil {
+		if qqManagedByNapCat && qq["enabled"] == nil {
 			qq["enabled"] = true
 			changed = true
 		}
@@ -889,8 +903,15 @@ func (m *Manager) ensureOpenClawConfig() {
 			pl["entries"] = ent
 		}
 		if ent["qq"] == nil {
-			ent["qq"] = map[string]interface{}{"enabled": true}
+			ent["qq"] = map[string]interface{}{"enabled": qqManagedByNapCat}
 			changed = true
+		} else if entry, ok := ent["qq"].(map[string]interface{}); ok && entry != nil {
+			if qqManagedByNapCat {
+				if _, ok := entry["enabled"]; !ok {
+					entry["enabled"] = true
+					changed = true
+				}
+			}
 		}
 
 		// Ensure plugins.installs.qq
@@ -922,6 +943,29 @@ func (m *Manager) ensureOpenClawConfig() {
 		}
 	}
 
+	if !qqShouldManage {
+		if ch, ok := cfg["channels"].(map[string]interface{}); ok && ch != nil {
+			if _, exists := ch["qq"]; exists {
+				delete(ch, "qq")
+				changed = true
+			}
+		}
+		if pl, ok := cfg["plugins"].(map[string]interface{}); ok && pl != nil {
+			if ent, ok := pl["entries"].(map[string]interface{}); ok && ent != nil {
+				if _, exists := ent["qq"]; exists {
+					delete(ent, "qq")
+					changed = true
+				}
+			}
+			if ins, ok := pl["installs"].(map[string]interface{}); ok && ins != nil {
+				if _, exists := ins["qq"]; exists {
+					delete(ins, "qq")
+					changed = true
+				}
+			}
+		}
+	}
+
 	if changed {
 		out, err := json.MarshalIndent(cfg, "", "  ")
 		if err != nil {
@@ -936,19 +980,116 @@ func (m *Manager) ensureOpenClawConfig() {
 	// Patch QQ plugin channel implementation: startAccount must return
 	// a long-lived Promise (covers both src/channel.ts and dist/channel.js,
 	// and both config-local/extensions and npm-global install paths).
-	qqInstallPath := ""
-	if pl, ok := cfg["plugins"].(map[string]interface{}); ok {
-		if ins, ok := pl["installs"].(map[string]interface{}); ok {
-			if qqIns, ok := ins["qq"].(map[string]interface{}); ok {
-				if p, ok := qqIns["installPath"].(string); ok {
-					qqInstallPath = p
-				}
+	if qqExtInstalled || strings.TrimSpace(qqInstallPath) != "" {
+		m.patchQQPluginChannel(ocDir, qqInstallPath)
+	}
+	m.patchWecomPluginChannel(ocDir)
+	m.patchFeishuPluginChannel(ocDir)
+}
+
+func (m *Manager) shouldManageQQIntegration(ocConfig map[string]interface{}, qqExtDir string) (bool, bool) {
+	pluginInstalled := m.isPanelPluginInstalled("qq")
+	napcatInstalled := m.hasManagedNapCatInstall()
+	setupMarked := m.qqChannelSetupMarked()
+	if strings.TrimSpace(qqExtDir) != "" {
+		if _, err := os.Stat(qqExtDir); err != nil {
+			return false, napcatInstalled
+		}
+	}
+	hasExistingQQConfig := hasExistingQQIntegrationConfig(ocConfig)
+	return shouldManageQQIntegrationState(pluginInstalled, napcatInstalled, setupMarked, hasExistingQQConfig)
+}
+
+func hasExistingQQIntegrationConfig(ocConfig map[string]interface{}) bool {
+	if ocConfig == nil {
+		return false
+	}
+	if channels, ok := ocConfig["channels"].(map[string]interface{}); ok && channels != nil {
+		if _, ok := channels["qq"].(map[string]interface{}); ok {
+			return true
+		}
+	}
+	if pl, ok := ocConfig["plugins"].(map[string]interface{}); ok && pl != nil {
+		if ent, ok := pl["entries"].(map[string]interface{}); ok && ent != nil {
+			if _, ok := ent["qq"].(map[string]interface{}); ok {
+				return true
+			}
+		}
+		if ins, ok := pl["installs"].(map[string]interface{}); ok && ins != nil {
+			if _, ok := ins["qq"].(map[string]interface{}); ok {
+				return true
 			}
 		}
 	}
-	m.patchQQPluginChannel(ocDir, qqInstallPath)
-	m.patchWecomPluginChannel(ocDir)
-	m.patchFeishuPluginChannel(ocDir)
+	return false
+}
+
+func shouldManageQQIntegrationState(pluginInstalled, napcatInstalled, setupMarked, hasExistingQQConfig bool) (bool, bool) {
+	if !setupMarked && !hasExistingQQConfig {
+		return false, false
+	}
+	return pluginInstalled || napcatInstalled || hasExistingQQConfig, napcatInstalled
+}
+
+func (m *Manager) qqChannelSetupMarked() bool {
+	if m.cfg == nil || strings.TrimSpace(m.cfg.DataDir) == "" {
+		return false
+	}
+	_, err := os.Stat(filepath.Join(m.cfg.DataDir, "qq-channel-enabled.flag"))
+	return err == nil
+}
+
+func (m *Manager) isPanelPluginInstalled(pluginID string) bool {
+	pluginID = strings.TrimSpace(pluginID)
+	if pluginID == "" || m.cfg == nil || strings.TrimSpace(m.cfg.DataDir) == "" {
+		return false
+	}
+	data, err := os.ReadFile(filepath.Join(m.cfg.DataDir, "plugins.json"))
+	if err != nil || len(data) == 0 {
+		return false
+	}
+	var state map[string]map[string]interface{}
+	if json.Unmarshal(data, &state) != nil {
+		return false
+	}
+	item, ok := state[pluginID]
+	if !ok || item == nil {
+		return false
+	}
+	if dir, _ := item["dir"].(string); strings.TrimSpace(dir) != "" {
+		if _, err := os.Stat(dir); err == nil {
+			return true
+		}
+	}
+	return false
+}
+
+func (m *Manager) hasManagedNapCatInstall() bool {
+	if m.isNapCatRunning() {
+		return true
+	}
+	if runtime.GOOS == "windows" {
+		home, _ := os.UserHomeDir()
+		candidates := []string{
+			filepath.Join(home, "NapCat"),
+			filepath.Join(home, "Desktop", "NapCat"),
+			`C:\NapCat`,
+			filepath.Join(home, "AppData", "Local", "NapCat"),
+		}
+		for _, dir := range candidates {
+			if strings.TrimSpace(dir) == "" {
+				continue
+			}
+			if _, err := os.Stat(dir); err == nil {
+				return true
+			}
+		}
+		return false
+	}
+	if out, err := runDockerOutput("inspect", "openclaw-qq"); err == nil && len(out) > 0 {
+		return true
+	}
+	return false
 }
 
 // patchQQPluginChannelTS fixes the critical bug where the QQ plugin's startAccount

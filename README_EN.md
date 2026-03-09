@@ -9,7 +9,7 @@
 Go Single Binary · React 18 · TailwindCSS · SQLite · WebSocket Real-time · Cross-platform
 
 [![License](https://img.shields.io/badge/license-CC%20BY--NC--SA%204.0-red?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-5.2.1-violet?style=flat-square)](https://github.com/zhaoxinyi02/ClawPanel/releases)
+[![Version](https://img.shields.io/badge/version-5.2.7-violet?style=flat-square)](https://github.com/zhaoxinyi02/ClawPanel/releases)
 [![Go](https://img.shields.io/badge/go-1.22+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev)
 [![React](https://img.shields.io/badge/react-18-61DAFB?style=flat-square&logo=react&logoColor=white)](https://react.dev)
 [![CI](https://github.com/zhaoxinyi02/ClawPanel/actions/workflows/ci.yml/badge.svg)](https://github.com/zhaoxinyi02/ClawPanel/actions/workflows/ci.yml)
@@ -26,6 +26,9 @@ Go Single Binary · React 18 · TailwindCSS · SQLite · WebSocket Real-time · 
 > **Disclaimer**
 >
 > This project is for **learning and research purposes only**. **Commercial use is strictly prohibited.** Using third-party clients to log in to QQ/WeChat may violate Tencent's Terms of Service and **carries a risk of account suspension**. Please use test accounts. The author has **not performed any reverse engineering** and only integrates existing open-source projects. **No responsibility is assumed for any consequences.** By downloading and using this project, you agree to the [full disclaimer](DISCLAIMER.md).
+
+> [!NOTE]
+> **v5.2.7 Update** — QQ (NapCat) now has a one-click full removal flow and stronger per-account OneBot config self-healing; plugin-backed channels can be installed directly from the channel page; plugin registry refresh is more reliable with a fixed mirror and Gitee fallback. See [changelogs/v5.2.7.md](changelogs/v5.2.7.md)
 
 > [!NOTE]
 > **v5.0.4 New** — 🔧 NapCat one-click diagnose & repair, system diagnostic report, QR login auto-detect & auto-close, disabled auto-login, container auto-restart after install, PATH detection fix. [View changelog](changelogs/v5.0.4.md)
@@ -47,6 +50,7 @@ Unified configuration for **20+ channels** with one-click enable/disable:
 ### Configuration Center
 - **Model Config**: Multi-provider management (OpenAI / Anthropic / Google / DeepSeek / Volcengine etc.)
 - **Agent Config**: System prompt, temperature, max tokens
+- **Browser Control Presets**: Visual switching between `browser.enabled=false` and `browser.enabled=true + browser.defaultProfile="openclaw"` to reduce accidental takeover of the system browser
 - **JSON Mode**: Direct editing of full configuration JSON
 - Auto-injects `compat.supportsDeveloperRole=false` for non-OpenAI providers
 
@@ -134,7 +138,7 @@ Built-in AI chat assistant floating panel, supports multi-provider/multi-model s
 **Linux / macOS**
 
 ```bash
-curl -sSO https://raw.githubusercontent.com/zhaoxinyi02/ClawPanel/main/scripts/install.sh && sudo bash install.sh
+curl -fsSL http://39.102.53.188:16198/clawpanel/scripts/install.sh -o install.sh && sudo bash install.sh
 ```
 
 Auto-completes: download binary → install to `/opt/clawpanel` → register system service → auto-start → configure firewall → start.
@@ -142,7 +146,7 @@ Auto-completes: download binary → install to `/opt/clawpanel` → register sys
 **Windows (PowerShell as Admin)**
 
 ```powershell
-irm https://raw.githubusercontent.com/zhaoxinyi02/ClawPanel/main/scripts/install.ps1 | iex
+irm http://39.102.53.188:16198/clawpanel/scripts/install.ps1 | iex
 ```
 
 Or download `ClawPanel-Setup.exe` from [Releases](https://github.com/zhaoxinyi02/ClawPanel/releases) and run as administrator.

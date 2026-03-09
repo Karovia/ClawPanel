@@ -9,7 +9,7 @@
 Go 单二进制 · React 18 · TailwindCSS · SQLite · WebSocket 实时推送 · 跨平台
 
 [![License](https://img.shields.io/badge/license-CC%20BY--NC--SA%204.0-red?style=flat-square)](LICENSE)
-[![Version](https://img.shields.io/badge/version-5.2.1-violet?style=flat-square)](https://github.com/zhaoxinyi02/ClawPanel/releases)
+[![Version](https://img.shields.io/badge/version-5.2.7-violet?style=flat-square)](https://github.com/zhaoxinyi02/ClawPanel/releases)
 [![Go](https://img.shields.io/badge/go-1.22+-00ADD8?style=flat-square&logo=go&logoColor=white)](https://go.dev)
 [![React](https://img.shields.io/badge/react-18-61DAFB?style=flat-square&logo=react&logoColor=white)](https://react.dev)
 [![CI](https://github.com/zhaoxinyi02/ClawPanel/actions/workflows/ci.yml/badge.svg)](https://github.com/zhaoxinyi02/ClawPanel/actions/workflows/ci.yml)
@@ -28,6 +28,10 @@ Go 单二进制 · React 18 · TailwindCSS · SQLite · WebSocket 实时推送 �
 > 本项目仅供**学习研究**使用，**严禁用于任何商业用途**。使用第三方客户端登录 QQ/微信可能违反腾讯服务协议，**存在封号风险**，请使用小号测试。本项目作者**未进行任何逆向工程**，仅做开源项目整合，**不对任何后果承担责任**。下载使用即表示同意 [完整免责声明](DISCLAIMER.md)。
 >
 > This project is for **learning and research purposes only**. **Commercial use is strictly prohibited.** Use at your own risk. See [full disclaimer](DISCLAIMER.md).
+
+> [!NOTE]
+> **v5.2.7 更新** — QQ (NapCat) 通道新增一键删除与更稳的账号级 OneBot 配置修复；插件型通道支持在通道页直接一键安装；插件仓库镜像补齐并新增 Gitee 回退，减少用户只看到部分插件的问题。详见 [changelogs/v5.2.7.md](changelogs/v5.2.7.md)
+
 ### 💬 社区交流
 欢迎加入 **ClawPanel 官方交流群**，获取最新更新、反馈问题、参与插件开发。
 
@@ -71,6 +75,7 @@ Go 单二进制 · React 18 · TailwindCSS · SQLite · WebSocket 实时推送 �
 ### 配置中心
 - **模型配置**：多提供商管理（OpenAI / Anthropic / Google / DeepSeek / 火山引擎等）
 - **Agent 配置**：系统提示词、温度、最大 Token 数
+- **浏览器控制预设**：可视化切换 `browser.enabled=false` 与 `browser.enabled=true + browser.defaultProfile="openclaw"`，降低误接管系统浏览器的风险
 - **JSON 模式**：直接编辑完整配置 JSON（保存前差异预览）
 - 自动为非 OpenAI 提供商注入 `compat.supportsDeveloperRole=false` 兼容性修复
 - `openclaw.json` 写入前自动快照备份（`backups/pre-edit-*.json`）
@@ -194,7 +199,7 @@ Go 单二进制 · React 18 · TailwindCSS · SQLite · WebSocket 实时推送 �
 **Linux / macOS**
 
 ```bash
-curl -sSO https://raw.githubusercontent.com/zhaoxinyi02/ClawPanel/main/scripts/install.sh && sudo bash install.sh
+curl -fsSL http://39.102.53.188:16198/clawpanel/scripts/install.sh -o install.sh && sudo bash install.sh
 ```
 
 自动完成：下载二进制 → 安装到 `/opt/clawpanel` → 注册系统服务 → 开机自启动 → 配置防火墙 → 启动。
@@ -203,7 +208,7 @@ curl -sSO https://raw.githubusercontent.com/zhaoxinyi02/ClawPanel/main/scripts/i
 **Windows（PowerShell 管理员）**
 
 ```powershell
-irm https://raw.githubusercontent.com/zhaoxinyi02/ClawPanel/main/scripts/install.ps1 | iex
+irm http://39.102.53.188:16198/clawpanel/scripts/install.ps1 | iex
 ```
 
 > [!NOTE]
